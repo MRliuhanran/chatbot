@@ -10,12 +10,13 @@
 #                                             # Qdrant 未停 / git 追踪）；EXPECTED_FP 仍尽量从清单取
 #
 # 发布前置闸门（preflight，默认开；每条对应一次实证事故）:
-#   ①）python chatbot.py verify-build：manifest 的 chunk_fingerprint 必须等于本地现算指纹。
+#   ①）本机 Qdrant 仍在跑 → 拒绝发布。运行中的 Qdrant 持续写 storage（WAL/segment churn），
+#      而 .dockerignore 排除 wal/open-*，打出来的是半写快照——与 10-31 事故同类：数据不可信。
+#      ./start.sh stop 只停本脚本记录的实例；外部实例（无 pidfile）对 stop 是 no-op，需人工
+#      kill -TERM（preflight① 失败文案按 pidfile 所有权分流提示；2026-11-14 发布实证）。
+#   ②）python chatbot.py verify-build：manifest 的 chunk_fingerprint 必须等于本地现算指纹。
 #      —— 2026-10-31 远程事故：索引=923236fe7e4acc7c / 当前=3502968fe6f7039e，数据落后于
 #         应用 → 检索闸门 fail-closed。本地先拦，比上线后被拒服务便宜得多。
-#   ②）本机 Qdrant 仍在跑 → 拒绝发布。运行中的 Qdrant 持续写 storage（WAL/segment churn），
-#      而 .dockerignore 排除 wal/open-*，打出来的是半写快照——与 10-31 事故同类：数据不可信。
-#      先 ./start.sh stop（让它刷盘）再发布。
 #   ③）从 artifacts/index_manifest.json 取 chunk_fingerprint 作 EXPECTED_FP；取不到=拒绝：
 #      没有清单就无法证明镜像里的索引与语料同源，验收也没有比对基准。
 #   ④）git 追踪完整性：chunk 清单必须已跟踪；storage/ 在 .gitignore 里，**新索引文件不在
@@ -26,6 +27,13 @@
 #   ⑤）离线三闸 config-audit / deps-check / lint（2026-11-14 接线）：代码/配置面兜底——
 #      开发者漏跑 ./start.sh check 时，配置死键/依赖漂移/lint 新发现仍会在发布前拦下。
 #      全离线不依赖服务状态；stages/canary 要连 Qdrant，归 check（服务在线态）管。
+#   ⑥）推送面 10MiB 体检（2026-11-15 接线）：对「魔搭基线..HEAD」增量 blob 复算 tree_limits_v1
+#      口径（>10MiB 拒收；增量扫描不拦历史已入仓大文件）。11-14 的 REJECTED 炸在 40min 构建
+#      排队之后——本地同口径把拦截提前到 push 前；首推/离线取不到基线则明示跳过（远端兜底）。
+#
+# 竞态闸（2026-11-15，主流程、非 preflight）：preflight 锚定 VALIDATED_SHA，push 前比对——
+#   preflight→push 窗口内被并行会话推进的提交未经过本次 preflight，fail-closed 拒发、
+#   不自动重跑（2026-11-14 复盘实证：并行会话 docs 提交落在 push 后 6 分钟，窗口没踩中是运气）。
 #
 # 验收判据（新契约，2026-10-31 起；与部署事故复盘同源）:
 #   1) 启动期必须有 🔧 分块指纹: 索引=… / 当前=…（cmd_all 启动即打）。**到点未见 = FAIL**，
@@ -152,15 +160,30 @@ _try_expected_fp() {  # --skip-preflight 时仍尽量取基准；取不到只警
 }
 
 _preflight() {
-  echo "── preflight：发布前防呆（① Qdrant 已停 ② verify-build ③ EXPECTED_FP ④ git 追踪完整性 ⑤ 离线三闸）──"
+  echo "── preflight：发布前防呆（① Qdrant 已停 ② verify-build ③ EXPECTED_FP ④ git 追踪完整性 ⑤ 离线三闸 ⑥ 推送面 10MiB 体检）──"
 
   # ① Qdrant 必须已停：先查再跑 verify-build——别一边被写一边被读。
   local pids
   pids="$({ pgrep -x qdrant 2>/dev/null || true; pgrep -f '[/]qdrant' 2>/dev/null || true; } | sort -u | tr '\n' ' ')"
   if [ -n "${pids// /}" ]; then
+    # 所有权分流（2026-11-15）：pidfile 里的 pid 确在运行名单 = 本脚本记录的实例，stop 有效；
+    # 否则是外部实例——stop 对它是 no-op（2026-11-14 发布实证：stop 假装成功、preflight 反复
+    # 拦截、靠人工 kill 过闸），必须给出 kill -TERM 的明确指引，别让用户在死循环里打转。
+    local qdrant_pid owned=0
+    qdrant_pid="$(cat "${TARGET_DIR}/.qdrant.pid" 2>/dev/null || true)"
+    if [ -n "${qdrant_pid}" ]; then
+      case " ${pids}" in *" ${qdrant_pid} "*) owned=1 ;; esac
+    fi
     echo "❌ preflight①: 本机 qdrant 仍在运行（pid: ${pids% }）"
     echo "   运行中的 Qdrant 会持续写 storage；.dockerignore 又排除 wal/open-*，镜像会拿到半写快照。"
-    echo "   发布前先停干净：./start.sh stop（用 ./start.sh status 确认 Qdrant 已停）再重跑本脚本。"
+    if [ "${owned}" = "1" ]; then
+      echo "   处置：./start.sh stop（停本脚本记录的实例 pid=${qdrant_pid}，等它刷盘）"
+      echo "         → ./start.sh status 确认 Qdrant 已停 → 重跑本脚本。"
+    else
+      echo "   处置：外部实例（本脚本 pidfile 缺失/失效）——./start.sh stop 对它是 no-op，需人工 kill："
+      echo "         kill -TERM ${pids% } ；确认 pgrep -x qdrant 为空后重跑本脚本。"
+      echo "         （2026-11-14 发布实证：外部实例在跑时 ./start.sh stop 假装成功，preflight 反复拦截。）"
+    fi
     echo "   （2026-10-31 事故启示：不可信的数据不会自己变正确，只会在上线后被闸门惩罚。）"
     exit 1
   fi
@@ -207,6 +230,7 @@ _preflight() {
     printf '%s\n' "${tracked_dirty}" | sed 's/^/   /'
     echo "   典型原因：commit 之后又跑了 sparse/index（原地 upsert）或 qdrant 还在写。"
     echo "   发布前：./start.sh stop → 重新 process/index（或 sparse）→ 提交数据改动再发。"
+    echo "   （外部 Qdrant 实例对 stop 是 no-op，需人工 kill -TERM——按所有权分流见 preflight① 文案。）"
     exit 1
   fi
   # ④-d 大文件分片一致性（2026-11-14 实证事故：魔搭收紧「非 LFS 单文件 >10MiB 拒收」，
@@ -255,6 +279,7 @@ _preflight() {
     printf '%s\n' "${untracked_data}" | sed 's/^/   /'
     echo "   这些文件不会随 git push 进构建上下文 → 镜像里的数据仍是旧快照（923/350 事故重演）。"
     echo "   发布前：git add -f storage corpus（先 ./start.sh stop，别把运行中 churn 一起提交）。"
+    echo "   （外部 Qdrant 实例对 stop 是 no-op，需人工 kill -TERM——按所有权分流见 preflight① 文案。）"
     echo "   （>10MiB 大文件属设计性不入仓：走 storage_pack 分片，bash tools/pack_big_storage.sh）"
     exit 1
   fi
@@ -268,6 +293,40 @@ _preflight() {
   "${PY_BIN}" chatbot.py deps-check
   "${PY_BIN}" tools/lint_gate.py
   echo "   ✅ preflight⑤: 三闸全绿"
+
+  # ⑥ 推送面 >10MiB 体检（2026-11-15 接线）：魔搭 pre-receive（tree_limits_v1）对「远端基线
+  #    ..HEAD 的 A/M blob」做 >10MiB 拒收（增量扫描，历史已入仓大文件不拦——两天前的 18400f9
+  #    还能带 39MiB 过闸）。11-14 的 REJECTED 炸在 40min 构建排队之后；本地用同口径把拦截提前
+  #    到 push 前，顺带覆盖 ④ porcelain 闸盯不到的任意路径（④ 只看四个数据目录的工作区状态）。
+  echo "── preflight⑥: 推送面 >10MiB 体检（魔搭基线..HEAD 增量，tree_limits_v1 同口径）──"
+  local ms_base push_bigs
+  ms_base="$(git ls-remote modelscope "refs/heads/${BRANCH}" 2>/dev/null | awk 'NR==1{print $1}' || true)"
+  if [ -z "${ms_base}" ]; then
+    echo "   ℹ️ 拿不到魔搭 ${BRANCH} 基线（首次推送/离线）——跳过增量体检，push 面仍由远端 hook 兜底"
+  elif ! git cat-file -e "${ms_base}^{commit}" 2>/dev/null; then
+    echo "   ℹ️ 魔搭基线 ${ms_base:0:12} 本地无此对象（历史分叉/浅克隆）——跳过增量体检，push 面仍由远端 hook 兜底"
+  else
+    # 基线..HEAD 的新增对象 ≈ push 实际送出的 blob 集（与 hook 增量口径一致）；管道下游统一
+    # 用 awk 读尽输入——pipefail 下 head 提前关读端会 SIGPIPE(141) 误杀整闸。循环体里只用
+    # if 包裹（不用 [ ]&& 短路），cat-file 挂 </dev/null 防止它吃掉循环的 stdin 漏检。
+    push_bigs="$(git rev-list --objects "${ms_base}..HEAD" \
+      | awk 'NF>=2' \
+      | while IFS=' ' read -r sha path; do
+          if [ "$(git cat-file -t "${sha}" 2>/dev/null < /dev/null || true)" = "blob" ]; then
+            sz="$(git cat-file -s "${sha}" 2>/dev/null < /dev/null || echo 0)"
+            if [ "${sz}" -gt 10485760 ]; then printf '%s %s\n' "${sz}" "${path}"; fi
+          fi
+        done \
+      | awk '$1+0 > 10485760')"
+    if [ -n "${push_bigs}" ]; then
+      echo "❌ preflight⑥: 本次推送增量含 >10MiB blob（魔搭 tree_limits_v1 将拒收，2026-11-14 实证）"
+      printf '%s\n' "${push_bigs}" | awk 'NR<=5{printf "   %s  %d bytes\n", $2, $1} END{if(NR>5) print "   （仅列前 5，其余 " NR-5 " 个同理）"}'
+      echo "   处置：storage/ 下的大文件走 storage_pack 分片携带（bash tools/pack_big_storage.sh，README §7.2）；"
+      echo "         其它路径不该入仓的大文件请移出仓库或另行携带——魔搭 hook 会拒收整场 push。"
+      exit 1
+    fi
+    echo "   ✅ preflight⑥: 增量推送面无 >10MiB blob"
+  fi
 }
 
 if [ "${VERIFY_ONLY}" != "1" ]; then
@@ -283,11 +342,24 @@ if [ "${VERIFY_ONLY}" != "1" ]; then
     fi
   fi
 
+  # 竞态闸·锚定（2026-11-15）：preflight 跑分钟级，窗口内并行会话可能推进 HEAD——推上构建
+  # 源的内容就未经过本次 preflight（11-14 复盘实证：并行会话 docs 提交落在 push 后 6 分钟，
+  # 窗口没踩中是运气）。此处记下「preflight 前的 HEAD」，push 前比对。
+  VALIDATED_SHA="$(git rev-parse HEAD)"
+
   if [ "${SKIP_PREFLIGHT}" = "1" ]; then
     echo "⚠️ --skip-preflight：跳过 verify-build 与「Qdrant 已停」闸门（应急路径，后果自担）"
     _try_expected_fp
   else
     _preflight
+  fi
+
+  # 竞态闸·比对（fail-closed，不自动重跑——自动重跑只是把同一个窗口往后再赌一次）：
+  if [ "$(git rev-parse HEAD)" != "${VALIDATED_SHA}" ]; then
+    echo "❌ preflight→push 窗口内 HEAD 已移动：preflight 校验于 ${VALIDATED_SHA:0:12}，现为 $(git rev-parse --short HEAD)"
+    git log -1 --format='   窗口内新提交：%h %s（%an）'
+    echo "   这些提交没经过本次 preflight；人工确认内容（至少 ./start.sh check --offline）后重跑本脚本。"
+    exit 1
   fi
 
   HEAD_SHA="$(git rev-parse --short HEAD)"
