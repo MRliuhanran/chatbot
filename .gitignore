@@ -54,6 +54,9 @@ chromedriver/
 # ---- 运行时产物 ----
 *.log
 *.log.*
+# CLH（concurrent-log-handler，2026-11-16 换芯）的锁文件：日志 rag.log → 锁 .__rag.lock
+# （其源码 getLockFilename 会去掉 *.log 扩展名加 .__ 前缀，不落在上面 *.log.* 内）
+.__*.lock
 *.out
 *.pid
 .qdrant-initialized

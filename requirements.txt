@@ -64,6 +64,14 @@ pydantic-settings==2.14.1
 # 双重身份以直接 import 为准。版本 = 本机现役快照。
 pydantic==2.11.7
 
+# 多进程安全轮转日志（2026-11-16 换芯）：chatbot.py _file_handler 惰性 import
+# ConcurrentRotatingFileHandler —— CLI 与常驻服务同时写 rag.log 时 flock 串行化
+# 「查大小→轮转→写入」，自带 stale-fd 复核与 fork 检测（等价并取代手写
+# _LockedRotatingFileHandler ~79 行，删除于同一日）。缺包时软降级退标准库
+# RotatingFileHandler（单进程安全），不炸主流程；因此必须进 Docker 应用层 pip 行，
+# 否则容器多进程日志安全静默退化。传递依赖 portalocker 已在下方闭包区锁定。
+concurrent-log-handler==0.9.31
+
 # 进程编排（D4，2026-11-11，可选）：supervisord 托管 Qdrant/Ollama/infinity/应用四进程
 # （./start.sh supervisor）。容器默认入口仍是 chatbot.py all（模型引导 + 两段式就绪门
 # supervisor 表达不了），故不进 Docker 的 pip 层 —— 只服务本地/手动编排，不装不影响。
@@ -107,6 +115,9 @@ packaging==25.0
 pandas==1.5.3
 pillow==12.3.0
 portalocker==3.2.0
+# portalocker 身份变化（2026-11-16）：换芯前是全仓零 import 的遗留 pin（chatbot.py/
+# tools/start.sh 均无消费点）；换芯后是 concurrent-log-handler 的运行时依赖
+# （其 Requires-Dist: portalocker>=2.6.0，本 pin 3.2.0 满足），保留且勿删。
 # protobuf：A4 校准回现役 6.33.6（旧 5.29.6 是建清单当天的解析结果）。6.x 同时满足
 # 两族约束：opentelemetry-proto 1.42.1 要 <7、streamlit 1.62 要 <8（metadata 实证），
 # 处在唯一交集带内 —— 升级任一方时此处重验。

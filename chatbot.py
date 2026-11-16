@@ -617,86 +617,6 @@ class _StdoutHandler(logging.StreamHandler):
             self.handleError(record)
 
 
-class _LockedRotatingFileHandler(RotatingFileHandler):
-    """多进程安全的轮转：flock 把「查大小→轮转→写入」整段串起来。
-
-    CLI（process/index/…）与常驻服务（api/serve）可能同时写同一份 rag.log：两个进程
-    同时进 doRollover 会互相覆盖 *.log.N，日志丢行甚至把轮转中的文件写坏。fcntl 不可用
-    的平台退回基类行为（单进程安全，多进程轮转尽力而为，不让日志把主流程带崩）。
-
-    flock 之外还要修第二个失效源（stale fd）：进程 A 轮转 rename 后，进程 B 手里
-    持有的 fd 仍指向已被改名的 rag.log.N —— 只凭 fd 偏移继续写，日志会落进旧编号
-    文件直到 B 自己触发下一次轮转。emit 里按「当前路径的 inode/大小」复核：
-    fd 已脱离现行文件就重开，当前路径真实大小超限就按它轮转。
-    """
-
-    def shouldRollover(self, record):
-        """禁用基类 fd 位置轮转：BaseRotatingHandler.emit 的默认流程还会走一遍
-        (stream.tell() + len(msg)) >= maxBytes —— fd 陈旧时这是**旧文件的偏移**，结论不可
-        靠（实测：每条 emit 轮转两次、备份文件只剩目标交替）。轮转的唯一触发点交给
-        _rotate_if_current_is_full（按当前路径真实大小），本钩子恒 False。
-        单参签名必须随标准库（RotatingFileHandler.emit 内部调 self.shouldRollover(record)）：
-        以前多出的 msg 形参让两条降级分支（无 fcntl / 锁文件打不开）在 super().emit 里一走
-        就 TypeError —— 异常又被基类 emit 的 handleError 吞掉，轮转静默失效。"""
-        return False
-
-    def emit(self, record):
-        try:
-            import fcntl
-        except ImportError:
-            super().emit(record)
-            return
-        try:
-            fd = os.open(self.baseFilename + ".lock", os.O_CREAT | os.O_WRONLY, 0o644)
-        except OSError:
-            super().emit(record)
-            return
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            self._resync_borrowed_fd()
-            if self.stream is None:
-                self.stream = self._open()
-            self._rotate_if_current_is_full()
-            logging.FileHandler.emit(self, record)
-        finally:
-            os.close(fd)  # close 即释放 flock
-
-    def _resync_borrowed_fd(self):
-        """fd 指向的文件若已不是当前 backing 文件（他人轮转 rename 走过），重开到现行文件。"""
-        try:
-            st_path = os.stat(self.baseFilename)
-        except OSError:
-            return
-        if self.stream is None:
-            return
-        try:
-            st_fd = os.fstat(self.stream.fileno())
-        except OSError:
-            try:
-                self.stream.close()
-            except Exception:
-                pass
-            self.stream = self._open()
-            return
-        if (st_fd.st_dev, st_fd.st_ino) != (st_path.st_dev, st_path.st_ino):
-            self.stream.close()
-            self.stream = self._open()
-
-    def _rotate_if_current_is_full(self):
-        """按**当前路径真实大小**判定轮转：stream.tell() 在 fd 陈旧时是旧文件的偏移，不可信。"""
-        if not self.maxBytes:
-            return
-        try:
-            if os.path.getsize(self.baseFilename) < self.maxBytes:
-                return
-        except OSError:
-            return
-        try:
-            self.doRollover()
-        except Exception:
-            pass  # 轮转失败按原文件继续写（保守：不丢日志，占盘风险交给下一次 emit 重试）
-
-
 _LOG_FILE = None
 # 日志文件默认名的单一定义处：文件 handler 与 Streamlit 报错提示（指向 rag.log）共用，
 # 避免两处各写一个默认字符串，以后改默认名只改这一行。
@@ -709,12 +629,22 @@ def _file_handler():
     必须轮转：固定 FileHandler 会无限增长，长跑几个月吃满容器可写层，届时"Qdrant 写不进"
     的根因被磁盘满掩盖，而运维是被指到这里来看根因的。轮转产生的 rag.log.N 不匹配
     .gitignore 的 *.log，故 .gitignore 里另有 *.log.* 一条。
+
+    多进程安全交给 concurrent-log-handler（2026-11-11 审计后换芯）：CLI 与常驻服务可能
+    同时写同一份 rag.log，它用 flock 串行化「查大小→轮转→写入」，并自带 stale-fd 复核
+    （inode/dev 对不上就强制重开，等价于旧手写 _resync_borrowed_fd）与 fork 检测。
+    包缺失/锁打不开时退回标准库 RotatingFileHandler（单进程安全，多进程轮转尽力而为），
+    不让日志把主流程带崩。
     """
     global _LOG_FILE
     if _LOG_FILE is None:
         path = os.getenv("RAG_LOG_FILE", DEFAULT_LOG_FILE)
         try:
-            h = _LockedRotatingFileHandler(path, maxBytes=10 * 1024 * 1024, backupCount=3, encoding="utf-8")
+            from concurrent_log_handler import ConcurrentRotatingFileHandler as _Cls
+        except ImportError:
+            _Cls = RotatingFileHandler  # 降级阶梯：无 CLH 时退基类
+        try:
+            h = _Cls(path, maxBytes=10 * 1024 * 1024, backupCount=3, encoding="utf-8")
             h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
         except Exception:
             h = None
