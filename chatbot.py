@@ -5,8 +5,9 @@
 #   · L2 纯函数不读全局配置、不碰 st/网络/磁盘；需要配置时显式传参。
 #   · L3 适配器独占 requests/qdrant_client/torch 的 IO 与生命周期。
 #   · L4 只依赖 L3 的 Protocol；L6 是唯一允许 import streamlit 的层。
-#   · 指纹单元（_CHUNKING_CODE_UNITS / _embed_code_fingerprint / lexicon_fingerprint
+#   · 指纹单元（_CHUNKING_CODE_UNITS / _embed_http_code_key / lexicon_fingerprint
 #     列出的函数）源码禁改：改名/加装饰器/改空白都会让 inspect.getsource 变化 → 全量重建。
+#     （_embed_code_fingerprint 已删：npz 缓存时代指纹机，2026-11-17 死码复审退役。）
 #     嵌入侧同理有第二套身份键 _embed_http_code_key（http_embeddings/_model_http_json/
 #     HttpEmbeddingBackend 源码哈希）：改这几处函数 = 服务"嵌入代码"换代，收藏集收编
 #     闸门与 embed_parity.json 凭证全部失效，index 会全量重算 —— 属预期，不做外科手术。
@@ -360,46 +361,10 @@ def offline_workers(mem_mb=None, unit_mb=_OFFLINE_WORKER_MEM_MB):
     return max(1, min(hw_cores(), by_mem))
 
 
-def embed_batch_size(device, mem_mb=None):
-    """嵌入批大小：**按设备与可用内存派生**（显式 RAG_EMBED_BATCH_SIZE 时不调用本函数）。
-
-    实测梯度（真语料；MPS = 本机 M2/8G/2048 块，CPU = 2 线程模拟 2vCPU 容器/128 块）：
-
-      MPS fp16 : bs   8    16    32    64    128
-                 块/秒 13.0  12.9  11.8  12.2  10.9
-                 峰值MB 2067  2067  2067  3091  3093
-      MPS fp32 : bs   8    16    32    　（2026-11-04 插电探针；本机 Ollama/serve 同驻、
-                 块/秒 20    21    19          可开内存仅 ~2.3G，按文档设
-                                                RAG_INDEX_ALLOW_LOW_MEMORY=1 放行——绝对值
-                                                含换页拖累，只取相对序：平坦 ±5%，16 维持默认）
-      CPU fp32 : bs   8    16    32    64    128
-                 块/秒  4.7   4.7   5.2   5.0   3.0
-                 峰值MB 2174  2118  2245  2594  2100
-
-    结论：**两边都不是越大越好**。MPS 上 16 与 8 并列最快、比 64 快 6% 且少占 1GB 显存；
-    CPU 上 32 最快（每批的 python/padding 开销摊薄），而 128 在 8G 机器上因内存压力塌到
-    3.0 块/秒（fp32 激活随批线性涨）。故取各设备**实测最优点**，再按"内存不足退一档"收口。
-    fp32 MPS（2026-11-04）补测（b8/16/32 = 20/21/19 条/秒；**单次运行、无重复方差估计**，
-    差异 1 条/秒在噪声量级 = 无法宣称显著最优）→ **维持默认 16**；读数绝对值含同驻换页
-    拖累，只采相对序。未过 >20% 调整阈值——逻辑不改，此表为终版探针。
-    """
-    mem = hw_mem_mb() if mem_mb is None else mem_mb
-    if device == "mps":
-        batch = 16
-    elif device == "cuda":
-        # 本机无 CUDA 设备可实测：按**显存**派生（fp16 权重 ~1.2GB、每样本激活 ~40MB 量级，
-        # 取显存 1/8 作批预算），显存读不到退回 64；仍可被 RAG_EMBED_BATCH_SIZE 覆盖。
-        try:
-            import torch
-            vram_mb = int(torch.cuda.get_device_properties(0).total_memory) // 1048576
-        except Exception:
-            vram_mb = 0
-        batch = max(8, min(128, (vram_mb // 8) // 40)) if vram_mb else 64
-    else:
-        batch = 32
-    if mem is not None and mem < 4096:
-        batch = max(8, batch // 2)
-    return batch
+# （已删除）embed_batch_size()（2026-11-17 无效逻辑复审，43 行连实测梯度表）：批大小现按
+# 链路各自单点——构建稠密走 RAG_HTTP_EMBED_BATCH，进程内备胎 ST encode 用库默认批；
+# 本函数的唯一消费者只剩 [profile] 日志一行（读数无行为影响）。旧 torch 全量重算时代的
+# 实测依据（MPS 16 最优、CPU 32 最优、<4096MB 退一档）随该路退役，见 git 历史。
 
 
 # ── Qdrant 写批并发度：Little 定律 + 实测平台，不照抄核数 ──
@@ -490,19 +455,6 @@ def _detect_power():
     return state
 
 
-def _detect_build_device():
-    """本进程可用推理设备：mps > cuda > cpu（与 get_device 同判据，供预检独立调用）。"""
-    try:
-        import torch
-        if torch.backends.mps.is_available():
-            return "mps"
-        if torch.cuda.is_available():
-            return "cuda"
-    except Exception:
-        pass
-    return "cpu"
-
-
 def runtime_precision_policy(device=None, total_mb=None):
     """**查询侧精度预算档**（也是 index 的默认目标精度）。
 
@@ -514,7 +466,7 @@ def runtime_precision_policy(device=None, total_mb=None):
     显式 RAG_INFINITY_DTYPE 仍是最终覆写；构建与查询的档位一致性由 index 预检与
     embedpairs 记录（2026-11-10 嵌入服务化后入库档 = 服务端 --dtype，见 index_preflight）。
     """
-    device = device or _detect_build_device()
+    device = device or get_device()
     if total_mb is None:
         total_mb = _mem_total_mb()
     if device in ("mps", "cuda"):
@@ -545,7 +497,7 @@ def detect_resources():
     cores = hw_cores()
     total = _mem_total_mb()
     avail = _mem_available_mb()
-    device = _detect_build_device()
+    device = get_device()
     power = _detect_power()
     try:
         load1 = float(os.getloadavg()[0])
@@ -716,17 +668,18 @@ def _streamlit_runtime_state():
 
 # ── L1 值对象：运行时能力画像（全仓唯一设备判定入口）──
 # 业务代码只读字段，不再写 if device == "mps"/"cuda"；构造一次、处处复用。
+# （2026-11-17 复审）embed_batch 字段删除：批大小已按链路单点（构建 RAG_HTTP_EMBED_BATCH、
+# 进程内 ST 库默认），画像里只留可归因的观测字段。embed_batch_size() 随之退役（见 L363）。
 @dataclass(frozen=True)
 class RuntimeProfile:
     device: str
     dtype: str
     amp: bool
-    embed_batch: int
     threads: int
 
 
 def build_runtime_profile() -> RuntimeProfile:
-    """探测一次设备/精度/批大小；返回不可变画像。
+    """探测一次设备/精度/线程数；返回不可变画像。
     注意：这里会 import torch（经 get_device），只应在需要推理的入口（预热/引擎/索引）调用；
     CLI 的纯文件命令不应调用它，避免无谓的 torch 启动成本。
     """
@@ -736,7 +689,6 @@ def build_runtime_profile() -> RuntimeProfile:
         device=device,
         dtype="float16" if use_fp16 else "float32",
         amp=use_fp16,
-        embed_batch=EMBED_BATCH_SIZE or embed_batch_size(device),
         threads=hw_cores(),
     )
 
@@ -1244,8 +1196,9 @@ _RESERVED_SOURCE_FIELDS = {
     "contextual_text", "parent_id", "parent_chunk_count", "build_id", "lexicon_id",
     # 见 INDEX_BUILD_ID_FIELD 一组：这两个字段名也是内部保留键，不能被来源字段占用
     "chunk_fingerprint",
-    # 以下不是 payload 字段，而是**对外输出**要用的键：SOURCE_FIELD 原样写进
-    # steps.context_sources 等诊断输出，同名即就地覆盖 —— score/text/context/n/
+    # 以下不是 payload 字段，而是**对外输出**要用的键：SOURCE_FIELD 原样写进检索
+    # steps（STEP_RECALL/RRF/CANDIDATES/RESULTS）与资料装配行（_context_formatter），
+    # 同名即就地覆盖 —— score/text/context/n/
     # rerank_score/source_label/point_id 会静默变成来源字符串（响应看着正常，字段全错）。
     # source 是默认值本身，不能列入，否则启动必炸。
     "score", "text", "context", "n", "rerank_score", "source_label", "point_id",
@@ -1330,10 +1283,9 @@ PARENT_MAX_TOKENS = env_int_min("RAG_PARENT_MAX_TOKENS", 512, 1)
 # 每个文档都抛 ValueError 让 process 全量失败（报错点还落在组件内部，指不到配置）。
 CHUNK_OVERLAP = env_int_min("RAG_CHUNK_OVERLAP", 32, 0)
 PARENT_MIN_TOKENS = env_int_min("RAG_PARENT_MIN_TOKENS", 192, 0)
-# 死配置：子块最小长度由 overlap 与句子边界决定，当前**没有任何消费点**，且已从切分指纹
-# payload 移除（留在指纹里只会让"改它"触发一次无意义的全量重建）。保留解析只为对 .env 里
-# 的历史写入做具名校验；要真正接进子块合并逻辑时，必须同步把它放回指纹。
-CHILD_MIN_TOKENS = env_int_min("RAG_CHILD_MIN_TOKENS", 32, 0)
+# （已删除）RAG_CHILD_MIN_TOKENS：子块最小长度由 overlap 与句子边界决定，全仓**零消费点**
+# 且早已从切分指纹 payload 移除（留在指纹里只会让"改它"触发一次无意义的全量重建）。
+# 2026-11-17 死码复审连解析一并删除；旧 .env 若有残留由 config-audit 的 RETIRED 名单具名报错。
 if CHILD_MAX_TOKENS > PARENT_MAX_TOKENS:
     raise ValueError(f"RAG_CHILD_MAX_TOKENS={CHILD_MAX_TOKENS} 不能大于 RAG_PARENT_MAX_TOKENS={PARENT_MAX_TOKENS}")
 if CHUNK_OVERLAP >= CHILD_MAX_TOKENS:
@@ -1341,20 +1293,12 @@ if CHUNK_OVERLAP >= CHILD_MAX_TOKENS:
         f"RAG_CHUNK_OVERLAP={CHUNK_OVERLAP} 必须小于 RAG_CHILD_MAX_TOKENS={CHILD_MAX_TOKENS}："
         f"子块切分要求 overlap < capacity，否则每篇文档都在 splitter 里抛 ValueError（process 全量失败）"
     )
-# 嵌入批大小：**显式值优先**（>0）；未设/留空 = 按设备与可用内存派生（embed_batch_size()，
-# 规则来自实测梯度，见该函数文档）。旧写法默认 64 —— 那是一个与设备、内存都无关的常数：
-# MPS 上 64 比 16 慢 6% 且多占 1GB，CPU 上 128 会因内存压力从 5.2 掉到 3.0 块/秒。
-_BATCH_RAW = (os.getenv("RAG_EMBED_BATCH_SIZE") or "").strip()
-EMBED_BATCH_SIZE = env_int_min("RAG_EMBED_BATCH_SIZE", 1, 1) if _BATCH_RAW else 0
-# （已删除）SEMANTIC_EMBED_DEVICE：组件化后不再有"分块期嵌入设备"这一路，全仓无引用；
-# 索引/检索的设备选型仍由 INDEX_DEVICE（空=自动，见 get_device）与各后端决定。
-INDEX_DEVICE = os.getenv("INDEX_DEVICE", "")
-# index/sparse 的可开内存闸门（默认 0 = 不启用；魔塔 8G 档按 .env 显式开启）。阈值语义：
-# 嵌入阶段的实测峰值 ~2.2-3.0G（fp16 batch 16-32），若同机还有 serve/生成模型驻留就会
-# 顶穿 8G —— "重建与服务隔离"这条运维规则在这里用**可开内存**表达，而不是另起进程探测。
-# fail-closed 与 index 单例锁同款：门槛设了、读数低于它 = 明确报错退出；macOS 读不到
-# MemAvailable 时闸门跳过并显式说明（不静默放行成"检查过了"）。
-INDEX_MIN_FREE_MB = env_int_min("RAG_INDEX_MIN_FREE_MB", 0, 0)
+# （已删除）RAG_EMBED_BATCH_SIZE / embed_batch_size()（2026-11-17 无效逻辑复审）：批大小
+# 现按链路各自单点——构建稠密走 RAG_HTTP_EMBED_BATCH（L1425），进程内备胎 ST encode 用库
+# 默认批；这个全局旋钮的唯一消费者只剩 [profile] 日志一行（读数无行为影响）。旧 torch
+# 全量重算时代的实测梯度表（MPS 16 最优/CPU 32 最优）已随该路退役，见 git 历史。
+# （已删除）SEMANTIC_EMBED_DEVICE / INDEX_DEVICE：组件化后不再有"分块期嵌入设备"，索引/
+# 检索设备统一走 get_device（mps > cuda > cpu，全仓唯一判定入口）与各后端自身。
 QDRANT_HOST = os.getenv("QDRANT_HOST") or os.getenv("RAG_QDRANT_HOST") or "localhost"
 QDRANT_PORT = env_int_any(6333, "QDRANT_PORT", "RAG_QDRANT_PORT")
 # docker-compose.yml 的 QDRANT__SERVICE__API_KEY 取的就是它：不接这条通路，一旦设置了
@@ -1569,21 +1513,27 @@ def otel_emit_turn(fields: dict):
         log(f"⚠️  trace 发送失败（不影响本轮）: {type(exc).__name__}: {exc}")
 
 
-def record_turn_stats(fields: dict):
-    """追加一条单轮台账。写失败只告警不抛 —— 故障不能把台账升级成故障源（诊断路径
-    不许崩，与日志 handler 的兜底同一原则）。"""
-    if not TURN_STATS_ENABLED:
-        return
+def _append_jsonl_row(path, fields, label):
+    """台账式 JSONL 追加的共享内核（单轮/构建两份台账同款落盘协议）：
+    目录自动建、首列 ts、ensure_ascii=False、写失败只告警不抛 —— 故障不能把台账
+    升级成故障源（诊断路径不许崩，与日志 handler 的兜底同一原则）。"""
     try:
-        parent = os.path.dirname(TURN_STATS_FILE)
+        parent = os.path.dirname(path)
         if parent:
             os.makedirs(parent, exist_ok=True)
         row = {"ts": round(time.time(), 3)}
         row.update(fields)
-        with open(TURN_STATS_FILE, "a", encoding="utf-8") as fh:
+        with open(path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
     except Exception as exc:
-        log(f"⚠️  单轮台账写入失败（不影响本轮）: {type(exc).__name__}: {exc}")
+        log(f"⚠️  {label}写入失败（不影响本轮/本次构建）: {type(exc).__name__}: {exc}")
+
+
+def record_turn_stats(fields: dict):
+    """追加一条单轮台账。开关见 TURN_STATS_ENABLED；落盘协议见 _append_jsonl_row。"""
+    if not TURN_STATS_ENABLED:
+        return
+    _append_jsonl_row(TURN_STATS_FILE, fields, "单轮台账")
 
 
 # ── 构建台账（离线过程度量）───────────────────────────────────────────────────
@@ -1600,20 +1550,11 @@ def record_build_stats(fields: dict):
     """追加一条构建台账（process/index/sparse 成功收尾时各一条）。
 
     默认开（RAG_BUILD_STATS=0 关）：一行几百字节，换"每轮构建做了多少活、慢在哪一段"
-    的可复盘读数。写失败只告警不抛 —— 度量不许成为第二次故障源。
+    的可复盘读数。落盘协议见 _append_jsonl_row（与单轮台账同一内核）。
     """
     if not BUILD_STATS_ENABLED:
         return
-    try:
-        parent = os.path.dirname(BUILD_STATS_FILE)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        row = {"ts": round(time.time(), 3)}
-        row.update(fields)
-        with open(BUILD_STATS_FILE, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-    except Exception as exc:
-        log(f"⚠️  构建台账写入失败（不影响本次构建）: {type(exc).__name__}: {exc}")
+    _append_jsonl_row(BUILD_STATS_FILE, fields, "构建台账")
 
 
 def _source_of(record):
@@ -1758,11 +1699,19 @@ def strip_current_turn(history, query):
 
 
 def get_device():
-    import torch
-    if torch.backends.mps.is_available():
-        return "mps"
-    if torch.cuda.is_available():
-        return "cuda"
+    """全仓唯一设备判定入口：mps > cuda > cpu（2026-11-17 与 _detect_build_device 合一）。
+
+    torch 缺失/损坏时退 cpu（CLI 纯文件命令不付 torch 启动成本；预检/资源汇总走同款
+    容错）——真需要推理的路径随后会在 load_embedding_model 等加载点以具名错误暴露，
+    这里吞异常不掩盖任何"能跑但装错设备"的静默分叉。"""
+    try:
+        import torch
+        if torch.backends.mps.is_available():
+            return "mps"
+        if torch.cuda.is_available():
+            return "cuda"
+    except Exception:
+        pass
     return "cpu"
 
 
@@ -1771,15 +1720,15 @@ def _float16_ok(device):
 
 
 def _embed_use_fp16(device):
-    """嵌入计算路径的 fp16 政策（**单一事实源**）：GPU（mps/cuda）默认 fp16 权重 +
-    fp16 autocast；RAG_EMBED_FORCE_FP32=1 取消整条 fp16 计算路径 —— 权重精度（
-    load_embedding_model）、autocast（embed 调用点）、缓存精度标签（index 的 precision
-    变量）必须**同源读这里**，任何一处各写一份都会产生"标签说 fp32、算的却是 fp16"
-    的静默口径分裂（正是本仓反复点名的"两处各写一份必然分叉"原型）。
+    """嵌入侧 fp16 政策（**单一事实源**）：GPU（mps/cuda）默认 fp16 **权重**；
+    RAG_EMBED_FORCE_FP32=1 取消 fp16 权重档 —— 权重精度（load_embedding_model 的
+    model_kwargs / load_reranker_model 的 automodel_args）与精度档展示（serve 的
+    [profile] 行）必须**同源读这里**，任何一处各写一份都会产生"标签说 fp32、算的
+    却是 fp16"的静默口径分裂（正是本仓反复点名的"两处各写一份必然分叉"原型）。
 
-    本函数**不入** _embed_code_fingerprint 源码清单：档位是运行期（环境）配置而非代码
-    变更 —— precision 已是缓存键的一个字段，切档只发生在 fp16/fp32 两份缓存文件之间，
-    改档不失效任何旧缓存、也不需要触发全量重算。
+    2026-11-17 换 ST 后无 autocast：精度=权重（fp16 权重下旧版 autocast 本就幂等冗余，
+    随手工前向一并退役）。本函数**不入**任何 code 指纹清单：档位是运行期（环境）配置
+    而非代码变更 —— 改档不失效任何旧缓存、也不需要触发全量重算。
     """
     return _float16_ok(device) and not EMBED_FORCE_FP32
 
@@ -1821,19 +1770,26 @@ def _require_model_dir(path, what, hint):
 
 
 def load_embedding_model(device=None, model_path=None):
-    """嵌入模型加载：**权重精度按设备派生**（与 load_reranker_model 完全同款）。
+    """嵌入模型加载：sentence-transformers 单一实现（2026-11-17 换芯）。
 
-    GPU（mps/cuda）= fp16 权重：内存 2166MiB → 1083MiB，吞吐实测 28.2 块/s vs 纯 autocast
-    4.63 块/s（32 块探针，量化对拍 agent 实测；余弦 0.999998、top-10 近邻 recall 0.998）。
-    CPU = fp32（fp16 在 CPU 上不加速反而更慢），故容器走 CPU 时精度与语义同改造前。
-    RAG_EMBED_FORCE_FP32=1 = 质量优先档：GPU 也用 fp32 权重（消掉 fp16 量化折损，
-    代价约一倍算时）——判断走 _embed_use_fp16 单一事实源，与 autocast/缓存标签同源。
+    服务端 infinity 的 torch 引擎就是 ST 的补丁版（SentenceTransformerPatched）——
+    本地备胎换 ST 后两端**同库同源**：strip / CLS 池化 / L2 归一全部是 ST 原生行为，
+    旧手写 AutoModel 的复刻对齐史终结（曾因尾部 \n 多出一个 ▁ token 偏 ~0.003 cos，
+    见 embedpairs 探针注释；复刻与原版之间永远存在漂移面，同库即无漂可谈）。
 
-    注意：本函数在 _embed_code_fingerprint 的源码清单里 —— 改它会让稠密缓存文件名里的
-    code_key 变化，旧向量**自动作废、不会静默复用**（这是有意的：换精度必须全量重算）。
+    精度仍按设备派生（_embed_use_fp16 单一事实源）：GPU = fp16 权重（ST model_kwargs
+    的 torch_dtype 承载——fp16 权重下旧版 autocast 本就幂等冗余，随手工前向一并删除）；
+    CPU = fp32（fp16 在 CPU 上不加速反而更慢）。RAG_EMBED_FORCE_FP32=1 = 质量优先档
+    （GPU 也 fp32）。
+    截断显式钉 st.max_seq_length=512：查询侧短文本，与旧手写 max_length=512 同款上限
+    （bge-m3 tokenizer 上限 8192 太宽，不钉会在超长输入上与手写时代分叉）。
+
+    返回 (tokenizer, model, device) 三元组形态不变：tokenizer 供 trace 的 token 预算列
+    （与 load_rerank_tokenizer_only 同款用途），model = SentenceTransformer 对象
+    （embed() 对它调 encode）。
     """
     import torch
-    from transformers import AutoModel, AutoTokenizer
+    from sentence_transformers import SentenceTransformer
     device = device or get_device()
     dtype = torch.float16 if _embed_use_fp16(device) else torch.float32
     model_path = _require_model_dir(
@@ -1841,15 +1797,21 @@ def load_embedding_model(device=None, model_path=None):
         "创空间看运行日志的 [entrypoint] 权重下载行（下载完成后再试）；"
         "本地确认 RAG_EMBED_MODEL_PATH 指向可用的模型目录",
     )
-    tokenizer = AutoTokenizer.from_pretrained(model_path)
-    model = AutoModel.from_pretrained(model_path, torch_dtype=dtype).to(device)
-    model.eval()
-    return tokenizer, model, device
+    st = SentenceTransformer(model_path, device=device, model_kwargs={"torch_dtype": dtype})
+    st.max_seq_length = 512
+    return st.tokenizer, st, device
 
 
 def load_reranker_model(device=None):
+    """重排模型加载：CrossEncoder（与嵌入同日换芯，两端同源理由同 load_embedding_model）。
+
+    automodel_args torch_dtype = 权重精度按设备派生（_float16_ok 政策与旧版逐字同款）；
+    max_length 显式钉 RERANK_MAX_LENGTH（旧手写同款）。返回 (tokenizer, model, device)
+    三元组形态不变：tokenizer 供 trace 预算列，model = CrossEncoder（rerank_indices
+    对它调 predict）。
+    """
     import torch
-    from transformers import AutoModelForSequenceClassification, AutoTokenizer
+    from sentence_transformers import CrossEncoder
     device = device or get_device()
     dtype = torch.float16 if _float16_ok(device) else torch.float32
     model_path = _require_model_dir(
@@ -1857,10 +1819,11 @@ def load_reranker_model(device=None):
         "创空间看运行日志的 [entrypoint] 权重下载行（下载完成后再试）；"
         "本地确认 RAG_RERANK_MODEL_PATH 指向可用的模型目录",
     )
-    tokenizer = AutoTokenizer.from_pretrained(model_path)
-    model = AutoModelForSequenceClassification.from_pretrained( model_path, torch_dtype=dtype ).to(device)
-    model.eval()
-    return tokenizer, model, device
+    ce = CrossEncoder(
+        model_path, max_length=RERANK_MAX_LENGTH, device=device,
+        automodel_args={"torch_dtype": dtype},
+    )
+    return ce.tokenizer, ce, device
 
 
 def load_rerank_tokenizer_only():
@@ -1879,31 +1842,22 @@ def load_rerank_tokenizer_only():
         return None
 
 
-def _embed_batch(texts, tokenizer, model, device, autocast=False):
-    import torch
-    # 2026-11-10 与服务端对齐：sentence-transformers 在 tokenize 前强制 str(s).strip()
-    # （models/Transformer.py L499，infinity 继承之），本地旧实现直接送原文 —— 尾部
-    # "\n" 被编成多余的 ▁ token，CLS 向量偏 ~0.003 cos（40 点全库扫描实测：无尾部
-    # 空白 16 点全 1.000000，尾部含空白 24 点 min=0.995439）。**query 指令已在上层
-    # embed() 拼进文本**，这里 strip 的对象与方法与 ST 完全同构（含指令串无尾随空白
-    # 的性质，strip 后查询侧与服务端逐位一致）。
-    texts = [t.strip() for t in texts]
-    inputs = tokenizer(texts, padding=True, truncation=True, max_length=512, return_tensors="pt")
-    inputs = {k: v.to(device) for k, v in inputs.items()}
-    with torch.no_grad():
-        if autocast:
-            with torch.amp.autocast(device_type=device, dtype=torch.float16):
-                outputs = model(**inputs)
-        else:
-            outputs = model(**inputs)
-    cls = outputs.last_hidden_state[:, 0].float()
-    return torch.nn.functional.normalize(cls, p=2, dim=1)
+def embed(texts, tokenizer, model, device, is_query=False):
+    """嵌入薄壳：sentence-transformers encode（2026-11-17 换芯）。
 
+    is_query 时客户端拼 BGE_QUERY_INSTRUCTION 指令前缀——与 http 后端同口径
+    （两端各自拼，契约一致，见 _http_embed 同款代码）。
+    strip / CLS 池化 / L2 归一全部由 ST 承载：normalize_embeddings=True 与旧手写
+    F.normalize(p=2, dim=1) 同语义；strip 是 ST tokenize 前的原生行为（服务端
+    infinity 继承同一份 ST，两端同库同源）。tokenizer 形参保留（调用点三元组形态
+    不变），ST 内部自用。
 
-def embed(texts, tokenizer, model, device, is_query=False, autocast=False):
+    旧 _embed_batch（AutoModel 手工前向 + autocast）已删——它就是 ST 语义的逐字
+    复刻，换库后由库本体承担；等价性验收走 embedpairs 三侧对拍（cos≥0.999 闸）。
+    """
     if is_query:
         texts = [BGE_QUERY_INSTRUCTION + t for t in texts]
-    return _embed_batch(texts, tokenizer, model, device, autocast=autocast).cpu().numpy()
+    return model.encode(texts, normalize_embeddings=True)
 
 
 # ── 分块：归一、分句、父子打包 ──
@@ -2126,16 +2080,28 @@ def _package_version(name):
         return "unknown"
 
 
-def _chunking_code_fingerprint():
+def _source_fingerprint(names, hexlen=16):
+    """inspect.getsource 指纹的共享内核（分块指纹 / 嵌入 http 身份键两处共用；已删的
+    _embed_code_fingerprint 是第三份同型，随 npz 缓存退役）。各名源码串接后 sha256 取
+    前 hexlen 位；名字查不到（退役/未定义）记 <unavailable> 哨兵参与哈希 —— 指纹因此
+    与任何真实值都不同（fail-closed），不会静默匹配旧产物。
+
+    调用者自身**不得进 names**：指纹哈希的是别人的源码，改本函数不会换键（无需担心
+    本函数演进触发重建）。
+    """
     import inspect
     parts = []
-    for name in _CHUNKING_CODE_UNITS:
+    for name in names:
         fn = globals().get(name)
         try:
             parts.append(f"{name}:{inspect.getsource(fn)}")  # type: ignore[arg-type]
         except (OSError, TypeError):
             parts.append(f"{name}:<unavailable>")
-    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:hexlen]
+
+
+def _chunking_code_fingerprint():
+    return _source_fingerprint(_CHUNKING_CODE_UNITS)
 
 
 def _chunking_config_fingerprint():
@@ -2276,20 +2242,33 @@ def _load_doc_chunks(source_name, sha, fingerprint):
         return None
 
 
+def _write_json_atomic(path, obj, indent=None):
+    """JSON 原子落盘的共享内核（文档缓存/chunks meta/index manifest/对拍凭证/评估报告
+    五处同型，2026-11-17 去重复审合并）：tmp(path+".tmp") + os.replace —— 进程被杀/
+    写半截都不会留下"看起来完整"的假产物，读侧要么见旧文件要么见新文件。目录自动建；
+    写失败就地清掉半截 tmp（失败语义单点，调用方只管记日志/决定是否致命）。"""
+    tmp = path + ".tmp"
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=indent)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def _save_doc_chunks(source_name, sha, fingerprint, chunks):
     try:
-        os.makedirs(DOC_CHUNK_DIR, exist_ok=True)
         path = _doc_cache_path(source_name)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump( { "source": source_name, "sha256": sha, "chunking_fingerprint": fingerprint, "chunks": chunks }, f, ensure_ascii=False )
-        os.replace(tmp, path)
+        _write_json_atomic(path, { "source": source_name, "sha256": sha, "chunking_fingerprint": fingerprint, "chunks": chunks })
     except Exception as exc:
         log(f"    ⚠️  文档缓存写入失败（本次分块不受影响）: {type(exc).__name__}: {exc}")
-        try:
-            os.remove(tmp)  # 失败留下的半截 tmp 由 _gc_doc_chunks 兜底，这里先就地清
-        except (OSError, UnboundLocalError):
-            pass
 
 
 def _gc_doc_chunks(keep_names):
@@ -2499,10 +2478,7 @@ def chunks_db_write(meta, chunks):
                              ((STORE_CHUNKS, c["id"], json.dumps(c, ensure_ascii=False)) for c in chunks))
     finally:
         conn.close()
-    os.makedirs(_ARTIFACTS_DIR, exist_ok=True)
-    with open(CHUNKS_META_JSON + ".tmp", "w", encoding="utf-8") as f:
-        json.dump(meta, f, ensure_ascii=False, indent=2)
-    os.replace(CHUNKS_META_JSON + ".tmp", CHUNKS_META_JSON)
+    _write_json_atomic(CHUNKS_META_JSON, meta, indent=2)
 
 
 def _manifest_db_write(manifest):
@@ -2516,10 +2492,7 @@ def _manifest_db_write(manifest):
                          (STORE_MANIFEST, "current", json.dumps(manifest, ensure_ascii=False)))
     finally:
         conn.close()
-    os.makedirs(_ARTIFACTS_DIR, exist_ok=True)
-    with open(INDEX_MANIFEST_JSON + ".tmp", "w", encoding="utf-8") as f:
-        json.dump(manifest, f, ensure_ascii=False, indent=2)
-    os.replace(INDEX_MANIFEST_JSON + ".tmp", INDEX_MANIFEST_JSON)
+    _write_json_atomic(INDEX_MANIFEST_JSON, manifest, indent=2)
 
 
 def _chunks_fast_path_meta(paths, name_of, sources_now, fingerprint):
@@ -3133,26 +3106,11 @@ def _index_text(rec):
     return text
 
 
-_EMBED_CODE_FINGERPRINT = None
-
-
-def _embed_code_fingerprint():
-    """嵌入代码指纹：_embed_batch/embed 源码变化必须作废稠密向量缓存（换池化/归一化/截断等）。
-
-    旧实现只按模型路径+精度给缓存起名，改嵌入代码会静默复用旧向量。
-    """
-    global _EMBED_CODE_FINGERPRINT
-    if _EMBED_CODE_FINGERPRINT is None:
-        import inspect
-        parts = []
-        for name in ("_embed_batch", "embed", "load_embedding_model"):
-            fn = globals().get(name)
-            try:
-                parts.append(f"{name}:" + inspect.getsource(fn))  # type: ignore[arg-type]
-            except (OSError, TypeError):
-                parts.append(f"{name}:<unavailable>")
-        _EMBED_CODE_FINGERPRINT = hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:12]
-    return _EMBED_CODE_FINGERPRINT
+# （已删除）_embed_code_fingerprint/_EMBED_CODE_FINGERPRINT：npz 稠密缓存时代「改嵌入代码
+# 作废缓存」的指纹机，随 2026-11-10 嵌入服务化退役（稠密向量存 Qdrant 集合本体，无缓存
+# 文件可作废）；2026-11-17 复审确认零调用且其源码清单里的 _embed_batch 已被 ST 换芯删除
+# ——globals().get 返 None 使 getsource 抛 TypeError 被 except 吞，属坏死静默死码。同型
+# 指纹机现存两处活体（_chunking_code_fingerprint / _embed_http_code_key），见各自函数。
 
 
 # 模型目录不可用时的哨兵：表示"**无从判断**"，而不是某个哈希值。它进切分指纹后必然与
@@ -3230,15 +3188,7 @@ def _expected_embed_dim():
 def _embed_http_code_key():
     """http 嵌入客户端链路的代码指纹：`http_embeddings`（唯一请求实现）+ `_model_http_json`
     + 查询后端。改动任何一处（加校验、改指令前缀、改池化口径）都会换键 → 全量重算。"""
-    import inspect
-    parts = []
-    for name in ("http_embeddings", "_model_http_json", "HttpEmbeddingBackend"):
-        fn = globals().get(name)
-        try:
-            parts.append(f"{name}:" + inspect.getsource(fn))  # type: ignore[arg-type]
-        except (OSError, TypeError):
-            parts.append(f"{name}:<unavailable>")
-    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:12]
+    return _source_fingerprint(("http_embeddings", "_model_http_json", "HttpEmbeddingBackend"), hexlen=12)
 
 
 def _infinity_server_version():
@@ -3369,10 +3319,7 @@ def _parity_receipt_validate(receipt, identity, collection):
 
 def _parity_receipt_write(receipt):
     """原子写对拍接收凭证（embedpairs 绿灯时调用件交换）。"""
-    os.makedirs(_ARTIFACTS_DIR, exist_ok=True)
-    with open(PARITY_RECEIPT_JSON + ".tmp", "w", encoding="utf-8") as f:
-        json.dump(receipt, f, ensure_ascii=False, indent=2)
-    os.replace(PARITY_RECEIPT_JSON + ".tmp", PARITY_RECEIPT_JSON)
+    _write_json_atomic(PARITY_RECEIPT_JSON, receipt, indent=2)
 
 
 # ── 索引构建 ──
@@ -3550,16 +3497,12 @@ def build_index():
     import uuid
 
     import numpy as np
-    from qdrant_client import QdrantClient
     from qdrant_client.models import (
         CreateAlias,
         CreateAliasOperation,
         DeleteAlias,
         DeleteAliasOperation,
         Distance,
-        FieldCondition,
-        Filter,
-        MatchValue,
         Modifier,
         PayloadSchemaType,
         PointStruct,
@@ -4249,20 +4192,28 @@ def build_index():
 
 
 # ── 检索原语 ──
-def rerank_indices(query, documents, tokenizer, model, device, top_k=TOP_K, batch_size=RERANK_BATCH, max_length=RERANK_MAX_LENGTH):
+def rerank_indices(query, documents, model, top_k=TOP_K, batch_size=RERANK_BATCH):
+    """重排打分：CrossEncoder.predict（2026-11-17 换芯，与 load_reranker_model 配对）。
+
+    旧手写 tokenizer(pairs)+手工前向是 ST 批处理语义的逐字复刻，随换芯一并删除——
+    服务端 infinity 的重排引擎也是 ST（CrossEncoderPatched），两端同库同源。截断
+    长度由 load_reranker_model 的 max_length=RERANK_MAX_LENGTH 承载（旧 max_length
+    形参与手工 padding 一起退役）；tokenizer/device 形参同样退役（CrossEncoder 内部
+    自管，调用点三元组里的 tokenizer 仍返回给 trace 用）。
+
+    activation_fct 显式 Identity：CrossEncoder 默认激活是 nn.Sigmoid（config 无
+    sbert_ce_default_activation_function 且 num_labels==1 时），单调不改序但**改分数
+    展示**——旧口径是裸 logits，score 面向日志/置信度阈值，必须逐值同口径。
+    """
     import numpy as np
     import torch
     if not documents:
         return []
-    all_scores = []
-    for i in range(0, len(documents), batch_size):
-        batch = documents[i:i + batch_size]
-        pairs = [(query, d) for d in batch]
-        inputs = tokenizer(pairs, padding=True, truncation=True, max_length=max_length, return_tensors="pt")
-        inputs = {k: v.to(device) for k, v in inputs.items()}
-        with torch.no_grad():
-            logits = model(**inputs).logits.squeeze(-1)
-        all_scores.extend(logits.float().cpu().numpy().tolist())
+    scores = model.predict(
+        [(query, d) for d in documents], batch_size=batch_size,
+        activation_fct=torch.nn.Identity(), show_progress_bar=False,
+    )
+    all_scores = np.asarray(scores).tolist()
     # 稳定排序 + 与 http 后端一致的 tie-break（分数并列时按原下标升序，见 _http_rerank 的
     # sorted(-score, index)）：np.argsort 默认 quicksort 不稳定，并列表在 rr_k 边界两侧时
     # torch/http 两后端会把**不同**条目送进 top_k —— 切后端静默改变结果。
@@ -4427,8 +4378,8 @@ def resolve_collection_name(client, *, strict=False):
 
 
 # ── 生成装配：上下文、预算、裁剪 ──
-# 资料是否带编号与来源：带编号时模型能按 [n] 引用，客户端能把 [n] 回指到来源清单
-# （context_sources[].n 与这里的 n 一一对应）；来源名还让模型能判断这条资料与提问是否
+# 资料是否带编号与来源：带编号时模型能按 [n] 引用，客户端能把 [n] 回指到资料清单
+# （资料行 [n] 与这里的 n 同源，都出自 _context_formatter 的枚举）；来源名还让模型能判断这条资料与提问是否
 # 同域。关掉即回到"纯 parent_text"旧行为。
 CONTEXT_LABELS = env_bool("RAG_CONTEXT_LABELS", True)
 # 资料边界标签（与编号/来源正交）：每条资料包一层 <document>…</document>。资料消息与
@@ -4525,15 +4476,9 @@ def context_blocks(results):
     return [formatter(i, r, _source_of(r)) for i, r in enumerate(results, 1)]
 
 
-def context_sources(results):
-    out = []
-    for i, r in enumerate(results, 1):
-        source = _source_of(r)
-        row = { "n": i, "id": r.get("id", ""), "rerank_score": r.get("rerank_score"), "source": source, "source_label": SOURCE_LABEL }
-        if SOURCE_FIELD != "source":
-            row[SOURCE_FIELD] = source
-        out.append(row)
-    return out
+# （已删除）context_sources()：旧「来源清单行构造器」（response-era steps.context_sources
+# 的行形态），响应改 stream event 后零调用——上面的 context_blocks/_context_formatter 路
+# 是其活体替代。2026-11-17 死码复审删除。
 
 
 # 不发 system：system prompt 已整体移除，恒为空字符串（原回答规则与领域身份句不再可配）。
@@ -5097,8 +5042,7 @@ class TorchEmbeddingBackend:
         with engine._inference_lock():
             if engine._embed is None or engine._embed[1] is not model:
                 tokenizer, model, device = engine._get_embed()
-            query_emb = embed([query], tokenizer, model, device, is_query=True,
-                              autocast=_embed_use_fp16(device))
+            query_emb = embed([query], tokenizer, model, device, is_query=True)
         return query_emb[0].tolist()
 
 
@@ -5121,11 +5065,11 @@ class TorchRerankBackend:
     @_timed("rerank", threshold_s=5.0)
     def rerank(self, query: str, texts: Sequence[str], top_k: int):
         engine = self._engine
-        rr_tok, rr_model, rr_dev = engine._get_rerank()
+        rr_tok, rr_model, _ = engine._get_rerank()
         with engine._inference_lock():
             if engine._rerank is None or engine._rerank[1] is not rr_model:
-                rr_tok, rr_model, rr_dev = engine._get_rerank()
-            reranked = rerank_indices(query, list(texts), rr_tok, rr_model, rr_dev, top_k=top_k)
+                rr_tok, rr_model, _ = engine._get_rerank()
+            reranked = rerank_indices(query, list(texts), rr_model, top_k=top_k)
         return reranked, rr_tok
 
 
@@ -7618,10 +7562,10 @@ def _warm_engine(engine):
     """后台预热：词表、嵌入/重排模型、生成模型常驻 Ollama；失败仅告警（首查询冷加载兜底）。"""
     def _warm():
         try:
-            # L1 值对象只构造一次：把设备/精度/批大小/线程数打成一行，事后可归因。
+            # L1 值对象只构造一次：把设备/精度/线程数打成一行，事后可归因。
             _profile = build_runtime_profile()
             log(f"[profile] device={_profile.device} dtype={_profile.dtype} amp={int(_profile.amp)} "
-                f"embed_batch={_profile.embed_batch} threads={_profile.threads}")
+                f"threads={_profile.threads}")
             # 词表仍要预热（别名归一是查询路径上的同步调用）；jieba 已随分词组件化整体移除
             load_lexicon()
             # 嵌入/重排按后端预热：http=**等 infinity 真就绪再探**（2026-11-1 运行日志
@@ -7871,7 +7815,7 @@ def cmd_sparse(args=None):
 
 
 def _sparse_rebuild():
-    from qdrant_client import QdrantClient, models
+    from qdrant_client import models
     # 批量重建会话较长：客户端给普通查询 2 倍超时，逐页 scroll 沿用 QDRANT_TIMEOUT。
     client = _qdrant_client(timeout=QDRANT_TIMEOUT * 2)
     # strict：sparse 是**原地写**（update_vectors/set_payload 全部落在"该写的那份集合"上）。
@@ -8392,14 +8336,14 @@ def cmd_embedpairs(args=None):
         "The quick brown fox jumps over the lazy dog",
         "空格   制\\t表  与  换行\\n混杂 —— 1949。",
         # 尾部换行探针（2026-11-10 加）：钉死"本地 embed 与服务端 ST 同样剥空白"——
-        # 服务端 ST tokenize 前强制 strip；旧本地实现因尾部 \n 多出一个 ▁ token 而偏
-        # ~0.003 cos。此句若出现明显偏差，先对齐 _embed_batch 的 strip 再谈收编。
+        # 服务端 ST tokenize 前强制 strip；旧本地手写因尾部 \n 多出一个 ▁ token 而偏
+        # ~0.003 cos（2026-11-17 本地换 ST 后该漂移源不存在，探针保留作回归钉）。
         "《湖南农民运动考察报告》、星火燎原，各子军将有待于续编。\n",
     )
     log(f"A 侧（本地 torch，is_query=False）编码 {len(texts)} 句，首次加载权重需数十秒…")
     tokenizer, model, device = load_embedding_model()
     _t0 = time.time()
-    local = embed(texts, tokenizer, model, device, is_query=False, autocast=_embed_use_fp16(device))
+    local = embed(texts, tokenizer, model, device, is_query=False)
     _lcl_s = time.time() - _t0
     log(f"B 侧（http {EMBED_URL}，model={EMBED_MODEL_NAME}）编码同 {len(texts)} 句…")
     _t0 = time.time()
@@ -9174,11 +9118,7 @@ def cmd_evaluate(args=None):
             "per_query": per_query,
         }
         try:
-            out_tmp = args.out + ".tmp"
-            os.makedirs(os.path.dirname(os.path.abspath(args.out)) or ".", exist_ok=True)
-            with open(out_tmp, "w", encoding="utf-8") as f:
-                json.dump(report, f, ensure_ascii=False, indent=2)
-            os.replace(out_tmp, args.out)
+            _write_json_atomic(args.out, report, indent=2)
             log(f"报告已写入: {args.out}")
         except Exception as exc:
             log(f"⚠️  评估报告写入失败（读数输出不受影响）: {type(exc).__name__}: {exc}")
@@ -9217,6 +9157,11 @@ def cmd_evaluate(args=None):
 #      更毒：读者照文档配了、静默无效，还会反过来怀疑代码
 # ⚠️ 改动 _env_* 帮助函数签名时同步 _ENV_HELPER_KEYS；新增 shell 消费键时确认它
 #    在 start.sh 里的字面量形态能被 _ENV_KEY_RE 捕获（全大写下划线 ≥3 字符）。
+# ⚠️ 已知盲区（2026-11-17 复审定档）：A 项的 consumed 取自 env_* 解析调用的字面量，
+#    **解析了但值零消费**的旋钮会被算作"有消费点"（RAG_INDEX_MIN_FREE_MB=2048 曾凭
+#    此存活多轮审计——值从未被读过，闸门连着空气）。对账查"读了谁"，不查"读了之后
+#    有没有人用"；后者只能靠定期死码复审（本日复审连删 4 键，见 RETIRED_ENV_KEYS）。
+#    兜底习惯：给 .env 的每行配置写清它换来什么行为；复审时逐键问"谁读它、读了干嘛"。
 
 # 键名形状：首字符大写字母，之后大写/数字/下划线 ≥2 位。不收单双字符（无此短键）；
 # 结尾必须落在字母数字上——白名单前缀样式（OLLAMA_*、PYTORCH_MPS_*）里的裸下划线
@@ -9259,6 +9204,12 @@ RETIRED_ENV_KEYS = {
     "RAG_EMBED_CACHE": "向量缓存已退役（嵌入服务化）：稠密向量存 Qdrant 本体，无磁盘缓存",
     # 分句走 semantic-text-splitter（无语言码概念）；sentencex 已从 requirements 移除
     "RAG_SENTENCE_LANG": "分句换 semantic-text-splitter：无语言码概念，sentencex 已移除",
+    # 2026-11-17 死码/无效逻辑复审批量退役（四个键的解析行同日删除，见 chatbot.py 对应 tombstone）
+    "RAG_INDEX_MIN_FREE_MB": "index 内存闸门已删（2026-11-10 服务化后预检只剩合同三证+Qdrant 可达；"
+                             "2048 这行自服务化起就零消费——写它只是心理安慰，幻影闸门）",
+    "RAG_EMBED_BATCH_SIZE": "全局批旋钮无消费者（构建走 RAG_HTTP_EMBED_BATCH，进程内 ST encode 用库默认），随 embed_batch_size() 退役",
+    "RAG_CHILD_MIN_TOKENS": "子块最小长度零消费点（切分由 overlap+句界决定），早已不进切分指纹",
+    "INDEX_DEVICE": "设备判定统一 get_device（mps>cuda>cpu），无独立索引设备（该键自诞生起零消费）",
 }
 
 

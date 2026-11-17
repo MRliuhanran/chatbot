@@ -38,6 +38,12 @@ torch==2.7.1
 transformers==4.44.2
 tokenizers==0.19.1
 numpy==1.26.4
+# sentence-transformers：进程内 torch 嵌入/重排引擎本体（2026-11-17 备胎换芯）。
+# 服务端 infinity 的 torch 引擎就是 ST 补丁版（SentenceTransformerPatched /
+# CrossEncoderPatched），本地同库 = 备胎与服务端同源，strip/池化/归一零漂移面。
+# 它是 infinity-emb[torch] 的条件依赖（>=3.0.1,<4.0.0），不钉则容器"装当天最新"
+# 与本地漂——ST 主版本间 encode 行为有差异（如 max_seq_length 缺省），必须显式锁。
+sentence-transformers==3.4.1
 # 分句。**已退场（2026-11-11 全量组件审计）**：2026-10-14 组件化把分句/分块整体交给
 # semantic-text-splitter（TextSplitter 回调 token 计数切分），sentencex 经全仓库
 # 审计（*.py/*.sh）零 import 后从清单移除；当年"内置标点分句降级会把闭合引号切给

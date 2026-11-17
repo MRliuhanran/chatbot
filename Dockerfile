@@ -71,7 +71,7 @@ COPY models/bge-m3/1_Pooling/config.json /app/models/bge-m3/1_Pooling/config.jso
 # 缺装时代码各自软降级（缓存退场/观测退场；evaluate 容器内跑会 ImportError），
 # 装齐 = 容器与本地功能对等，不等的话容器悄悄少能力还难发现。
 # ⚠️ 单行 exec-form JSON 数组不能跨行续写（魔搭 parser 把续行当独立指令，见上）。
-RUN ["pip", "install", "--no-cache-dir", "--retries", "10", "--timeout", "120", "-i", "https://pypi.org/simple", "cachetools==7.1.4", "pydantic-settings==2.14.1", "opentelemetry-api==1.42.1", "opentelemetry-sdk==1.42.1", "opentelemetry-exporter-otlp-proto-http==1.42.1", "ir_measures==0.4.3", "pytrec-eval-terrier==0.5.11", "scipy==1.15.3", "concurrent-log-handler==0.9.31"]
+RUN ["pip", "install", "--no-cache-dir", "--retries", "10", "--timeout", "120", "-i", "https://pypi.org/simple", "cachetools==7.1.4", "pydantic-settings==2.14.1", "opentelemetry-api==1.42.1", "opentelemetry-sdk==1.42.1", "opentelemetry-exporter-otlp-proto-http==1.42.1", "ir_measures==0.4.3", "pytrec-eval-terrier==0.5.11", "scipy==1.15.3", "concurrent-log-handler==0.9.31", "sentence-transformers==3.4.1"]
 
 # ── 应用层依赖自检（2026-11-12 audit A4）：两行 pip 装完立刻对账，任何一行钉的版本
 #    ≠ 实装版本（镜像源劫持/解析漂移/单行笔误）当场构建失败，不等运行期炸在启动日志里。
