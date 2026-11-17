@@ -20,55 +20,18 @@
     python tools/build_stats.py --json          # 聚合结果以 JSON 输出
 
 坏行（写入半截等）跳过并计数，不中断汇总；缺 ts/stage 的行按坏行计。
+
+共享件（读 .env 单键 / JSONL 逐行解析 / p50-p95 / --json--tail 骨架）在
+tools/_stats_common.py——两个台账工具共用同一份协议，聚合口径留在本文件。
 """
 
-import json
-import math
-import os
 import sys
 
+sys.path.insert(0, __file__.rsplit("/", 1)[0])  # python -m tools.build_stats 时可达
+from _stats_common import fmt, pct, run_cli  # 目录自引用见上（E402 未进本仓 lint 面，无需 noqa）
+
 DEFAULT_FILE = "artifacts/builds.jsonl"
-_ENV_FILE = ".env"
 STAGES = ("process", "index", "sparse")
-
-
-def _env_get(key):
-    """从项目 .env 读单键（最小解析；进程环境优先由调用方自行覆盖）。"""
-    try:
-        with open(_ENV_FILE, encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if line.startswith(f"{key}="):
-                    return line.split("=", 1)[1].strip().strip("\"'")
-    except OSError:
-        pass
-    return None
-
-
-def _load_rows(path):
-    """读台账，返回 (合法行列表, 跳过的坏行数)。坏行 = json 失败、缺 ts 或缺 stage。"""
-    rows, bad = [], 0
-    with open(path, encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                row = json.loads(line)
-                if not isinstance(row, dict) or "ts" not in row or "stage" not in row:
-                    bad += 1
-                    continue
-                rows.append(row)
-            except ValueError:
-                bad += 1
-    return rows, bad
-
-
-def _pct(values, q):
-    if not values:
-        return None
-    xs = sorted(values)
-    return xs[max(0, math.ceil(q * len(xs)) - 1)]
 
 
 def _num_field(rows, key):
@@ -103,39 +66,35 @@ def summarize(rows):
         latest = bucket[-1]
         entry = {
             "runs": len(bucket),
-            "wall_s": {"p50": _pct(_num_field(bucket, "wall_s"), 0.5), "p95": _pct(_num_field(bucket, "wall_s"), 0.95)},
+            "wall_s": {"p50": pct(_num_field(bucket, "wall_s"), 0.5), "p95": pct(_num_field(bucket, "wall_s"), 0.95)},
             "latest": latest,
         }
         if stage == "process":
             rates = [r.get("reused") / r.get("docs") for r in bucket
                      if isinstance(r.get("docs"), (int, float)) and r.get("docs") and isinstance(r.get("reused"), (int, float))]
-            entry["reused_rate"] = {"p50": _pct(rates, 0.5), "p95": _pct(rates, 0.95),
+            entry["reused_rate"] = {"p50": pct(rates, 0.5), "p95": pct(rates, 0.95),
                                     "latest": rates[-1] if rates else None}
-            entry["chunks_per_s"] = {"p50": _pct(_num_field(bucket, "chunks_per_s"), 0.5),
-                                     "p95": _pct(_num_field(bucket, "chunks_per_s"), 0.95)}
+            entry["chunks_per_s"] = {"p50": pct(_num_field(bucket, "chunks_per_s"), 0.5),
+                                     "p95": pct(_num_field(bucket, "chunks_per_s"), 0.95)}
             entry["counts"] = {"docs": latest.get("docs"), "chunks": latest.get("chunks"),
                                "parents": latest.get("parents")}
         if stage == "index":
             rates = _hit_rates(bucket)
-            entry["cache_hit_rate"] = {"p50": _pct(rates, 0.5), "p95": _pct(rates, 0.95),
+            entry["cache_hit_rate"] = {"p50": pct(rates, 0.5), "p95": pct(rates, 0.95),
                                        "latest": rates[-1] if rates else None}
-            entry["embed_s"] = {"p50": _pct(_num_field(bucket, "embed_s"), 0.5), "p95": _pct(_num_field(bucket, "embed_s"), 0.95)}
-            entry["write_s"] = {"p50": _pct(_num_field(bucket, "write_s"), 0.5), "p95": _pct(_num_field(bucket, "write_s"), 0.95)}
+            entry["embed_s"] = {"p50": pct(_num_field(bucket, "embed_s"), 0.5), "p95": pct(_num_field(bucket, "embed_s"), 0.95)}
+            entry["write_s"] = {"p50": pct(_num_field(bucket, "write_s"), 0.5), "p95": pct(_num_field(bucket, "write_s"), 0.95)}
             entry["construct_rtt_s"] = {
-                "p50": [_pct(_num_field(bucket, "construct_s"), 0.5), _pct(_num_field(bucket, "rtt_s"), 0.5)],
-                "p95": [_pct(_num_field(bucket, "construct_s"), 0.95), _pct(_num_field(bucket, "rtt_s"), 0.95)],
+                "p50": [pct(_num_field(bucket, "construct_s"), 0.5), pct(_num_field(bucket, "rtt_s"), 0.5)],
+                "p95": [pct(_num_field(bucket, "construct_s"), 0.95), pct(_num_field(bucket, "rtt_s"), 0.95)],
             }
             entry["workers_seen"] = sorted({r.get("write_workers") for r in bucket if isinstance(r.get("write_workers"), int)})
             entry["precision_seen"] = sorted({r.get("precision") for r in bucket if r.get("precision")})
         if stage == "sparse":
-            entry["points"] = {"p50": _pct(_num_field(bucket, "points"), 0.5), "p95": _pct(_num_field(bucket, "points"), 0.95)}
+            entry["points"] = {"p50": pct(_num_field(bucket, "points"), 0.5), "p95": pct(_num_field(bucket, "points"), 0.95)}
             entry["workers_seen"] = sorted({r.get("workers") for r in bucket if isinstance(r.get("workers"), int)})
         out[stage] = entry
     return out
-
-
-def _fmt(v):
-    return "-" if v is None else f"{v:g}"
 
 
 def _print_human(s, path):
@@ -150,66 +109,35 @@ def _print_human(s, path):
             print(f"\n[{label}] （台账里还没有成功行）")
             continue
         w = e.get("wall_s") or {}
-        print(f"\n[{label}] 成功 {e['runs']} 次   墙钟 p50/p95: {_fmt(w['p50'])} / {_fmt(w['p95'])}s")
-        latest = e.get("latest") or {}
+        print(f"\n[{label}] 成功 {e['runs']} 次   墙钟 p50/p95: {fmt(w['p50'])} / {fmt(w['p95'])}s")
         if stage == "process":
             rr = e.get("reused_rate") or {}
             cps = e.get("chunks_per_s") or {}
-            print(f"  复用率 p50: {_fmt(rr['p50'])}（最新 {_fmt(rr['latest'])}）——低=增量失效：切分参数/语料都满血时异常")
-            print(f"  chunks/s p50: {_fmt(cps['p50'])}   最新的量级: docs={_fmt(e['counts']['docs'])}"
-                  f" chunks={_fmt(e['counts']['chunks'])} parents={_fmt(e['counts']['parents'])}")
+            print(f"  复用率 p50: {fmt(rr['p50'])}（最新 {fmt(rr['latest'])}）——低=增量失效：切分参数/语料都满血时异常")
+            print(f"  chunks/s p50: {fmt(cps['p50'])}   最新的量级: docs={fmt(e['counts']['docs'])}"
+                  f" chunks={fmt(e['counts']['chunks'])} parents={fmt(e['counts']['parents'])}")
         if stage == "index":
             cr = e.get("cache_hit_rate") or {}
-            print(f"  稠密缓存命中率 p50: {_fmt(cr['p50'])}（最新 {_fmt(cr['latest'])}）——低=语料/嵌入代码/模型变动触发重算")
+            print(f"  稠密缓存命中率 p50: {fmt(cr['p50'])}（最新 {fmt(cr['latest'])}）——低=语料/嵌入代码/模型变动触发重算")
             emb, wr = e.get("embed_s") or {}, e.get("write_s") or {}
-            print(f"  阶段分解 p50:  嵌入 {_fmt(emb['p50'])}s / 写批 {_fmt(wr['p50'])}s ——比值定位慢段")
+            print(f"  阶段分解 p50:  嵌入 {fmt(emb['p50'])}s / 写批 {fmt(wr['p50'])}s ——比值定位慢段")
             crt = e.get("construct_rtt_s") or {}
             p50c, p50r = (crt.get("p50") or [None, None])[0], (crt.get("p50") or [None, None])[1]
-            print(f"  写批分解 p50:  构造 {_fmt(p50c)}s + 往返 {_fmt(p50r)}s ——构造≫往返时加大并发无收益"
+            print(f"  写批分解 p50:  构造 {fmt(p50c)}s + 往返 {fmt(p50r)}s ——构造≫往返时加大并发无收益"
                   f"（workers 见过: {e['workers_seen']}，precision: {e['precision_seen']}）")
         if stage == "sparse":
             pts = e.get("points") or {}
-            print(f"  更新点数 p50: {_fmt(pts['p50'])}   页并发见过: {e['workers_seen']}")
+            print(f"  更新点数 p50: {fmt(pts['p50'])}   页并发见过: {e['workers_seen']}")
     print("\n读数原则: 台账只记成功行（失败在 rag.log）；近期一次要比，看 [latest]。")
 
 
 def main():
-    args = sys.argv[1:]
-    as_json = "--json" in args
-    args = [a for a in args if a != "--json"]
-    tail = None
-    if "--tail" in args:
-        i = args.index("--tail")
-        try:
-            tail = int(args[i + 1])
-            del args[i:i + 2]
-        except (IndexError, ValueError):
-            print("⚠️  --tail 需要跟一个数字，如 --tail 5")
-            return 1
-    path = args[0] if args else (_env_get("RAG_BUILD_STATS_FILE") or DEFAULT_FILE)
-    try:
-        rows, bad = _load_rows(path)
-    except FileNotFoundError:
-        print(f"还没有台账：{path} 不存在。跑一轮成功收尾的 process/index/sparse 后重试"
-              f"（RAG_BUILD_STATS 默认开；关闭时设 1 或 RAG_BUILD_STATS_FILE 重定向）。")
-        return 0 if os.path.exists(os.path.dirname(path) or ".") else 1
-    except OSError as exc:
-        print(f"❌ 台账不可读: {type(exc).__name__}: {exc}")
-        return 1
-    if bad:
-        print(f"⚠️  跳过 {bad} 个坏行（写入半截等，不影响其余汇总）")
-    if not rows:
-        print(f"台账为空：{path}")
-        return 0
-    if as_json:
-        print(json.dumps(summarize(rows), ensure_ascii=False, indent=2))
-        return 0
-    if tail:
-        for r in rows[-tail:]:
-            print(json.dumps(r, ensure_ascii=False))
-        return 0
-    _print_human(summarize(rows), path)
-    return 0
+    return run_cli(
+        sys.argv[1:], "RAG_BUILD_STATS_FILE", DEFAULT_FILE,
+        "跑一轮成功收尾的 process/index/sparse 后重试（RAG_BUILD_STATS 默认开；"
+        "关闭时设 1 或 RAG_BUILD_STATS_FILE 重定向）。",
+        summarize, _print_human, load_require=("stage",),
+    )
 
 
 if __name__ == "__main__":
