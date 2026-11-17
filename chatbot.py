@@ -1267,11 +1267,13 @@ RERANK_BATCH = env_int_min("RAG_RERANK_BATCH", 32, 1)  # padding 隔离下分数
 RERANK_MAX_LENGTH = env_int_min("RAG_RERANK_MAX_LENGTH", 384, 1)
 RERANK_ON = env_choice("RAG_RERANK_ON", "child", ("child", "parent"))
 PRELOAD_MODELS = env_bool("RAG_PRELOAD", True)  # api/serve 启动时后台预热模型与词典，首查询冷加载提前到启动期
-# 检索侧嵌入后端：torch=进程内（默认）；http=现成的 OpenAI 兼容嵌入服务（compose 用
-# infinity 容器起 bge-base-zh-v1.5，而**不**是自建微服务）。http 只作用于检索查询侧与
-# 预热：process 的分块语义定界与 index 入库固定进程内 torch（换后端不改切分/嵌入代码
-# 指纹，索引无需重建）。**重排同样已外置**：RAG_RERANK_BACKEND=http 时走 infinity 的
-# /v1/rerank（本地/容器默认同一实例托管 bge-m3 + bge-reranker-v2-m3），torch=进程内。
+# 检索侧嵌入后端：torch=进程内（降档逃生口）；http=现成的 OpenAI 兼容嵌入服务（infinity
+# 单实例托管 bge-m3 + bge-reranker-v2-m3，2026-10-30 起 .env=http/http；本地 start.sh
+# _ensure_infinity 托管、容器 cmd_all 编排为第 4 进程）。**2026-11-10 嵌入服务化后 index
+# 的稠密重算同样走 http_embeddings**（index_preflight 合同三证 = infinity 可达 / served
+# 名单含 EMBED_MODEL_NAME / 嵌入身份可解——build 依赖服务在线）；别名快照收编路零重算；
+# 进程内 torch 只剩降档档位与 embedpairs 对拍基准。**重排同样已外置**：RAG_RERANK_BACKEND=
+# http 时走 infinity 的 /v1/rerank，torch=进程内。
 # 非法取值启动即报错。
 EMBED_BACKEND = env_choice("RAG_EMBED_BACKEND", "torch", ("torch", "http"))
 # OpenAI 兼容 base_url：以 /v1 结尾（OpenAI SDK 惯例），客户端拼 "{url}/embeddings"。
