@@ -1398,6 +1398,12 @@ SOURCE_PAYLOAD_FIELDS = tuple(dict.fromkeys((SOURCE_FIELD, "source", "book")))
 # 两者之比 ≈1 → 只有新增段被 prefill；≫1 → 整段重算。
 TURN_STATS_ENABLED = env_bool("RAG_TURN_STATS", False)
 TURN_STATS_FILE = (os.getenv("RAG_TURN_STATS_FILE") or "").strip() or os.path.join(_ARTIFACTS_DIR, "turns.jsonl")
+# 台账轮转（2026-11-24）：单文件超过 10MiB 即整文件 rename，保留 2 代（.1/.2）。台账是
+# 一行一 JSON 的追加文件，工具只读当前文件；旧读数在备份里可手工查。轮转失败只告警，
+# 绝不让诊断路径变成故障源（与日志 handler 同一原则）。
+TURN_STATS_MAX_BYTES = 10 * 1024 * 1024
+TURN_STATS_BACKUPS = 2
+_JSONL_APPEND_LOCK = threading.Lock()
 
 # 观测（2026-11-10 组件解耦，OTel 核心）：设 RAG_OTLP_ENDPOINT 才生效——未设 = 每轮零
 # 成本 no-op（连 opentelemetry 都不 import，全程懒加载）。OTLP HTTP 端点（Logfire /
@@ -1513,18 +1519,35 @@ def otel_emit_turn(fields: dict):
         log(f"⚠️  trace 发送失败（不影响本轮）: {type(exc).__name__}: {exc}")
 
 
-def _append_jsonl_row(path, fields, label):
+def _rotate_jsonl(path, max_bytes, backups):
+    """按大小轮转 JSONL（path → path.1 → … → path.N）。失败只告警。"""
+    if max_bytes <= 0 or not os.path.exists(path) or os.path.getsize(path) < max_bytes:
+        return
+    for idx in range(backups - 1, 0, -1):
+        src = f"{path}.{idx}"
+        if os.path.exists(src):
+            os.replace(src, f"{path}.{idx + 1}")
+    os.replace(path, f"{path}.1")
+
+
+def _append_jsonl_row(path, fields, label, rotate_bytes=0, backups=1):
     """台账式 JSONL 追加的共享内核（单轮/构建两份台账同款落盘协议）：
     目录自动建、首列 ts、ensure_ascii=False、写失败只告警不抛 —— 故障不能把台账
-    升级成故障源（诊断路径不许崩，与日志 handler 的兜底同一原则）。"""
+    升级成故障源（诊断路径不许崩，与日志 handler 的兜底同一原则）。
+
+    rotate_bytes > 0 时先做整文件轮转（保留 backups 代）；轮转+追加在同一把进程锁内，
+    避免 UI 多线程同时写台账时把行写进刚被 rename 的旧文件句柄。"""
     try:
         parent = os.path.dirname(path)
         if parent:
             os.makedirs(parent, exist_ok=True)
         row = {"ts": round(time.time(), 3)}
         row.update(fields)
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        with _JSONL_APPEND_LOCK:
+            if rotate_bytes:
+                _rotate_jsonl(path, rotate_bytes, backups)
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
     except Exception as exc:
         log(f"⚠️  {label}写入失败（不影响本轮/本次构建）: {type(exc).__name__}: {exc}")
 
@@ -1533,7 +1556,7 @@ def record_turn_stats(fields: dict):
     """追加一条单轮台账。开关见 TURN_STATS_ENABLED；落盘协议见 _append_jsonl_row。"""
     if not TURN_STATS_ENABLED:
         return
-    _append_jsonl_row(TURN_STATS_FILE, fields, "单轮台账")
+    _append_jsonl_row(TURN_STATS_FILE, fields, "单轮台账", TURN_STATS_MAX_BYTES, TURN_STATS_BACKUPS)
 
 
 # ── 构建台账（离线过程度量）───────────────────────────────────────────────────

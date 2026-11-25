@@ -14,6 +14,9 @@
 · 耗时 p50/p95：检索（retrieval_elapsed）与生成侧（gen_elapsed）。
 · 首字延迟（ttft_s）与解码速率（tps）：前者含加载+prefill，后者只算 eval_count/eval_duration；
   老台账没有这两个字段时自动跳过（不补 0）。
+· 换页税（paged_in_ms）与正文首字（content_first_s）：前者是本轮 page-in 毫秒数（内存
+  压力的直接读数），后者是正文首块到达秒数（ttft 含 think，两者差值 = 思维链时长）；
+  老台账没有这两个字段时同样自动跳过。
 
 用法：
     python tools/turn_stats.py                 # 读 .env 的 RAG_TURN_STATS_FILE（默认 artifacts/turns.jsonl）
@@ -56,7 +59,7 @@ def summarize(rows):
     status, done_reason, errors = {}, {}, {}
     zero_out = []
     retrieval, gen, evals, prefill, ratios = [], [], [], [], []
-    ttfts, tpss = [], []
+    ttfts, tpss, paged, content_first = [], [], [], []
     over_window, big_window = [], []
     num_ctxs = set()
     for r in rows:
@@ -76,7 +79,8 @@ def summarize(rows):
             zero_out.append(r)
         for key, bucket in (("retrieval_elapsed", retrieval), ("gen_elapsed", gen),
                             ("eval_count", evals), ("prompt_eval_count", prefill),
-                            ("ttft_s", ttfts), ("tps", tpss)):
+                            ("ttft_s", ttfts), ("tps", tpss),
+                            ("paged_in_ms", paged), ("content_first_s", content_first)):
             v = r.get(key)
             if isinstance(v, (int, float)) and not isinstance(v, bool):
                 bucket.append(v)
@@ -110,6 +114,8 @@ def summarize(rows):
         "prefill_ratio": {"p50": pct(ratios, 0.5), "p95": pct(ratios, 0.95)},
         "ttft_s": {"p50": pct(ttfts, 0.5), "p95": pct(ttfts, 0.95)},
         "tps": {"p50": pct(tpss, 0.5), "p95": pct(tpss, 0.95)},
+        "paged_in_ms": {"p50": pct(paged, 0.5), "p95": pct(paged, 0.95)},
+        "content_first_s": {"p50": pct(content_first, 0.5), "p95": pct(content_first, 0.95)},
         "over_window": len(over_window),
         "prompt_over_90pct_window": len(big_window),
         "num_ctx_seen": sorted(num_ctxs),
@@ -156,6 +162,11 @@ def _print_human(s, path):
         d = s[k]
         print(f"  {label:<9} { fmt(d['p50']) } / { fmt(d['p95']) }")
     print("读法: 首字高而 tps 正常 = 加载/prefill 慢；tps 低 = 算力或换页（内存压力的滞后指标）")
+    print("换页 / 正文首字 p50 / p95:")
+    for k, label in (("paged_in_ms", "换页(ms): "), ("content_first_s", "正文(s): ")):
+        d = s[k]
+        print(f"  {label:<11} {fmt(d['p50'])} / {fmt(d['p95'])}")
+    print("读法: 换页高 = 内存压力（paged_in_ms）；正文(s) - 首字(s) ≈ 思维链时长（content_first_s）")
 
 
 def main():
