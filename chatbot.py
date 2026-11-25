@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import asyncio
 import atexit
 import contextlib
 import copy
@@ -24,6 +25,7 @@ import glob
 import hashlib
 import json
 import logging
+import math
 import os
 import queue
 import re
@@ -50,6 +52,9 @@ try:
     from pydantic import TypeAdapter, ValidationError
 except ImportError as exc:
     raise ImportError("缺少依赖 pydantic（env_* 配置解析用，pydantic-settings 同族），安装: pip install pydantic") from exc
+# index/sparse 单例锁内核（2026-11-18）：FileLock = fcntl.flock，进程消亡由内核释放，
+# 不存在陈旧锁/PID 复用（详见 INDEX_LOCK_FILE 段注释）。纯 py 小依赖，直接 import。
+from filelock import FileLock, Timeout
 load_dotenv()
 
 # ── 启动副作用 ──
@@ -710,15 +715,12 @@ def _timed(label: str, threshold_s: float = 2.0):
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 API_URL = f"{OLLAMA_BASE_URL}/api/chat"
 MODEL = os.getenv("MODEL", "qwen3.5:2b-q4_K_M")
-# serve 的端口单点（2026-11-11 审计 A2 的根因修复）：此前 serve 在 5 处硬编码 8501，
-# 而 start.sh 的健康检查读 RAG_LOCAL_PORT —— 覆盖端口后 start.sh 等 8599 的新 Door、
-# serve 却把服务钉在 8501 上，90s 超时假死。现在两边读**同一个键**：
-#   · serve 子进程：env_int_any 依次读 RAG_LOCAL_PORT → RAG_APP_PORT（别名兼容将来
-#     换名），缺省 8501 = .streamlit/config.toml 裸 run 的缺省端口（两者必须一致，
-#     否则"裸 streamlit run chatbot.py"与 ./start.sh serve 是两个端口）；
-#   · start.sh：APP_PORT="${RAG_LOCAL_PORT:-8501}" + _load_dotenv 后重算（.env 里
-#     写的也生效）；容器 all 不受影响 —— 它读 RAG_HTTP_PORT（平台健康探测固定 7860，
-#     是另一个部署面），端口分叉只在"本地 serve"这一面成立。
+# serve 的端口单点（2026-11-11 审计 A2；2026-11-22 编排重写后语义不变）：
+#   · cmd_serve（app program）：env_int_any 依次读 RAG_LOCAL_PORT → RAG_APP_PORT，
+#     缺省 8501 = .streamlit/config.toml 裸 run 的缺省端口（两者必须一致）。
+#   · 本地：supervisord 载荷先 source .env，故 .env 里写 RAG_LOCAL_PORT 也生效；
+#     容器：Dockerfile ENV 设 RAG_APP_PORT=7860（平台健康探测固定 7860）。
+#   没有第二处端口真相：start.sh 不再读端口，旧的 RAG_HTTP_PORT/all 路径已删除。
 APP_PORT = env_int_any(8501, "RAG_LOCAL_PORT", "RAG_APP_PORT")
 # 思维链唯一开关：模型/页面/API/会话共用（默认关）；开启时只展示（历史与正文同栏）、永不进入生成上下文。
 THINK = env_bool("RAG_THINK", False)
@@ -804,6 +806,30 @@ def _ollama_session():
         session = requests.Session()
         _OLLAMA_SESSION_TLS.session = session
     return session
+
+
+_OLLAMA_CLIENT_TLS = threading.local()
+
+
+def _ollama_sdk_client():
+    """Ollama **官方 SDK**（ollama 包）的线程本地 Client —— 生成侧唯一传输通道（B3/C1）。
+
+    与 _ollama_session 同一策略：线程本地复用连接（keep-alive 不减、跨线程零竞争）。
+    超时在这里一次性定死，语义与旧 requests timeout=(10.0, _read_timeout) 逐条对齐：
+      · connect/write/pool = 10s —— 连接阶段始终有闸（Ollama 没起/端口不通要快速暴露）；
+      · read = RAG_STREAM_READ_TIMEOUT（0=不限 → None）—— 输出阶段按配置可以无限等。
+    该配置是进程级常量，Client 生命周期与线程一致，不存在"改配置不生效"的窗口。
+    线程本地 Client 不随请求关闭（连接池常驻，同旧 Session）；单次流式响应由 SDK 的
+    上下文管理器在流结束/生成器关闭时回收（提前 return 的路径靠生成器 GC 兜底）。
+    """
+    client = getattr(_OLLAMA_CLIENT_TLS, "client", None)
+    if client is None:
+        import httpx
+        import ollama
+        read_timeout = STREAM_READ_TIMEOUT if STREAM_READ_TIMEOUT > 0 else None
+        client = ollama.Client(host=OLLAMA_BASE_URL, timeout=httpx.Timeout(10.0, read=read_timeout))
+        _OLLAMA_CLIENT_TLS.client = client
+    return client
 
 
 # ── 动态上下文窗口（唯一来源：Ollama 模型元数据，不再配置）──────────────────
@@ -1067,10 +1093,12 @@ def stream_chat(messages, *, temperature=None, num_ctx=None, num_predict=None, t
     人数、不卸载模型（驻留/卸载交给 Ollama keep_alive）。
     **时间闸均可关闭（0=不限）**：读空闲 RAG_STREAM_READ_TIMEOUT、整轮上限 RAG_TURN_TIMEOUT。
     配置为 0 后卡死不会自动报错，只能手动「停止生成」——这是"输出不限时间"的显式代价。
+    传输层自 2026-11-22（B3/C1）改用 ollama **官方 SDK**（ollama.Client，线程本地复用，
+    见 _ollama_sdk_client）：NDJSON 解析/流式迭代交给 SDK，本函数只保留上面全部闸门、
+    think 开关与事件合同（error 与 done 互斥、done 附带四段时间字段，逐字未动）。
     """
     options = _chat_options(temperature, num_ctx, num_predict)
     use_think = THINK if think is None else bool(think)
-    r = None
     _mem_checked = 0.0         # 上次采样墙钟（monotonic）
     dropped_thinking = 0
     try:
@@ -1082,30 +1110,28 @@ def stream_chat(messages, *, temperature=None, num_ctx=None, num_predict=None, t
             log(f"🛑 内存熔断（发起前）：{_pre} → 本轮不发起生成")
             yield EVENT_ERROR, f"内存水位过高（{_pre}），已中止本轮生成；请稍后重试"
             return
-        # try 内发起请求：requests 缺失/连接失败要走 EVENT_ERROR，而不是从生成器里
-        # 抛出去砸消费侧（requests 由 _ollama_session 惰性 import，失败同样落在这层）。
-        # 不发请求级 keep_alive：驻留/卸载交给 Ollama 服务端自身策略（上游默认 5m），
-        # 应用层不编排组件行为。
-        payload = { "model": MODEL, "messages": messages, "stream": True, "think": use_think, "options": options, }
-        # (connect, read) 分开：连接恒 10s；读空闲由 RAG_STREAM_READ_TIMEOUT 决定，0=不限（None）。
-        # 连接阶段始终有闸（Ollama 没起/端口不通要快速暴露），输出阶段按配置可以无限等。
-        _read_timeout = STREAM_READ_TIMEOUT if STREAM_READ_TIMEOUT > 0 else None
-        r = _ollama_session().post( API_URL, json=payload, stream=True, timeout=(10.0, _read_timeout), )
+        # try 内发起请求：SDK/依赖缺失、连接失败都要走 EVENT_ERROR，而不是从生成器里
+        # 抛出去砸消费侧（ollama 官方 SDK 由 _ollama_sdk_client 惰性 import，失败同样
+        # 落在这层）。不发请求级 keep_alive：驻留/卸载交给 Ollama 服务端自身策略（上游
+        # 默认 5m），应用层不编排组件行为。超时三段语义定义在 _ollama_sdk_client。
+        client = _ollama_sdk_client()
         # 不做"设备类失败 → 换 CPU 档重发"：分档由 _gen_gpu_branch 启动期定死，请求期
         # 既不检测也不翻转（那是兼容旧行为里"白试一次失败才收敛"的浪费延迟路径）。
-        if r.status_code != 200:
-            yield EVENT_ERROR, f"HTTP {r.status_code} {r.text[:300]}"
-            return
+        # HTTP 非 200 与流内 {"error":...} 由 SDK 升成 ResponseError，在 except 里按
+        # 旧合同产出 EVENT_ERROR（error 与 done 互斥）—— 手写状态码分支不再存在。
+        # （2026-11-22 B3/C1：NDJSON 解析整体交官方 ollama SDK，本函数只保留闸门、
+        #   think 开关与事件合同；块粒度与旧 NDJSON 行粒度相同，闸门触发点零变化。）
         _gen_started = time.monotonic()
-        for line in r.iter_lines():
-            # 整轮硬上限检查必须在空行 continue **之前**：异常/恶意流若持续发空行而无任何
-            # 有效数据，读空闲超时（对"无数据"计数）时任一行都不再绕过 —— 旧顺序下本轮能
-            # 被纯空行挂到天荒地老（STREAM_READ_TIMEOUT 只断"完全没字节"，空行就是字节）。
+        for resp in client.chat(
+            model=MODEL, messages=messages, stream=True, think=use_think, options=options,
+        ):
+            # 整轮硬上限检查必须在最前：异常/恶意流若持续发空块而无任何有效数据，
+            # 读空闲超时（对"无数据"计数）时任一块都不再绕过。
             if TURN_TIMEOUT and (time.monotonic() - _gen_started) > TURN_TIMEOUT:
                 yield EVENT_ERROR, f"生成超时：本轮超过 {TURN_TIMEOUT:.0f}s（RAG_TURN_TIMEOUT）"
                 return
-            # 内存熔断：按墙钟采样（不按行数 —— chunk 密度随模型/负载变化，行数不是时间）。
-            # 放在空行 continue 之前：空行刷屏时同样要能熔断，不能被 continue 绕过。
+            # 内存熔断：按墙钟采样（不按块数 —— chunk 密度随模型/负载变化，块数不是时间）。
+            # 放在任何 continue 类分支之前：空块刷屏时同样要能熔断。
             _now = time.monotonic()
             if MEM_GUARD and _now - _mem_checked >= MEM_SAMPLE_MS / 1000.0:
                 _mem_checked = _now
@@ -1114,17 +1140,9 @@ def stream_chat(messages, *, temperature=None, num_ctx=None, num_predict=None, t
                     log(f"🛑 内存熔断：{_trip} → 中止本轮生成")
                     yield EVENT_ERROR, f"内存水位过高（{_trip}），已中止本轮生成；请稍后重试"
                     return
-            if not line:
-                continue
-            chunk = json.loads(line)
-            if chunk.get("error"):
-                # return 而不是 continue：本函数对外承诺「error 与 done 互斥」，消费侧
-                # （唯一的消费方 _run_assistant_turn 只在 done 时入历史）
-                # 全靠这条。旧写法 continue 会让同一流后面的 {"done":true} 照常产出 done，
-                # 于是「被错误打断的残缺答案」同时满足 done 与非空，被写进会话历史 ——
-                # 而页面只渲染了错误，那段答案用户一个字符都没见过。
-                yield EVENT_ERROR, f"[Ollama] {chunk['error']}"
-                return
+            # SDK 返回 pydantic ChatResponse；转 dict 后沿用旧合同的取值形状
+            # （message/done/done_reason/四段时间字段；exclude_none ≈ 旧的"缺字段"语义）。
+            chunk = resp.model_dump(exclude_none=True)
             message = chunk.get("message") or {}
             # 生产端唯一闸门：关着时事件流里不存在 EVENT_THINKING。
             if message.get("thinking"):
@@ -1153,11 +1171,29 @@ def stream_chat(messages, *, temperature=None, num_ctx=None, num_predict=None, t
                 }
     except Exception as exc:
         _ename = type(exc).__name__
-        # 归因必须分开：ConnectionError 绝大多数是**连接建立失败/被重置**（Ollama 没起、
-        # 端口不通、服务重启瞬间 —— requests 的 (10, READ) 超时里 10s 就会抛），把它的
-        # 文案写成"等待超过读空闲超时无新数据"会指错方向（调大 RAG_STREAM_READ_TIMEOUT
-        # 毫无用处）。真正属于读空闲的只有 ReadTimeout；RAG_STREAM_READ_TIMEOUT=0 时读阶段
-        # 无闸，此时 Timeout 只可能来自连接阶段（10s）。
+        # ollama.ResponseError = HTTP 非 200（SDK 把服务端正文原样带在 error 里，与旧
+        # r.text[:300] 同源）或流内 {"error":...}（SDK 默认 status_code=-1）。必须 return
+        # 而不是 continue：本函数对外承诺「error 与 done 互斥」，消费侧（唯一的消费方
+        # _run_assistant_turn 只在 done 时入历史）全靠这条 —— 否则「被错误打断的残缺答案」
+        # 会同时满足 done 与非空被写进历史，而页面只渲染了错误。
+        try:
+            import ollama as _ollama_sdk
+            _is_resp_err = isinstance(exc, _ollama_sdk.ResponseError)
+        except Exception:
+            _is_resp_err = False
+        if _is_resp_err:
+            if getattr(exc, "status_code", -1) == -1:
+                yield EVENT_ERROR, f"[Ollama] {exc}"
+            else:
+                yield EVENT_ERROR, f"HTTP {exc.status_code} {str(exc)[:300]}"
+            return
+        # 归因必须分开：ConnectionError 家族绝大多数是**连接建立失败/被重置**（Ollama 没起、
+        # 端口不通、服务重启瞬间），把它的文案写成"等待超过读空闲超时无新数据"会指错方向
+        # （调大 RAG_STREAM_READ_TIMEOUT 毫无用处）。真正属于读空闲的只有 ReadTimeout；
+        # RAG_STREAM_READ_TIMEOUT=0 时读阶段无闸，此时 Timeout 只可能来自连接阶段（10s）。
+        # 名字集 = requests（旧传输）与 httpx（SDK 传输）两侧异常类名的并集：
+        # ConnectError/ConnectTimeout/RemoteProtocolError/PoolTimeout 是 httpx 对
+        # 连不上/重置/池耗尽的叫法，按同一处方给「先查 ollama serve/URL」的指引。
         if _ename in ("ReadTimeout", "Timeout"):
             if STREAM_READ_TIMEOUT > 0:
                 yield EVENT_ERROR, (f"生成超时：连接已建立但等待超过 {STREAM_READ_TIMEOUT:.0f}s 无新数据"
@@ -1165,14 +1201,11 @@ def stream_chat(messages, *, temperature=None, num_ctx=None, num_predict=None, t
             else:
                 yield EVENT_ERROR, (f"生成超时：{_ename}: {exc}"
                                     f"（RAG_STREAM_READ_TIMEOUT=0 已关闭读空闲超时，本错误来自连接阶段）")
-        elif _ename == "ConnectionError":
+        elif _ename in ("ConnectionError", "ConnectError", "ConnectTimeout", "RemoteProtocolError", "PoolTimeout"):
             yield EVENT_ERROR, (f"生成失败：连不上 Ollama 或连接被重置（{_ename}: {exc}）"
                                 f"—— 先确认 ollama serve 在跑、OLLAMA_BASE_URL/NO_PROXY 正确，再看 ollama 日志")
         else:
             yield EVENT_ERROR, f"{_ename}: {exc}"
-    finally:
-        if r is not None:
-            r.close()
 
 
 # 内存策略（2026-10-28 定稿）：只有内存一条上限 —— 不做互斥 / 排队 / 人数 / 并发闸，
@@ -1181,7 +1214,7 @@ def stream_chat(messages, *, temperature=None, num_ctx=None, num_predict=None, t
 #   · Ollama：按服务端 OLLAMA_KEEP_ALIVE 自身策略（上游默认 5m）决定驻留/卸载；
 #   · 检索：懒加载，首次用到后在进程内常驻；
 #   · Qdrant：自身配置管理。
-# 熔断之后仍被 OOM kill 的，兜底路径不变：entrypoint 进程级巡检就地重启（只重启进程）。
+# 熔断之后仍被 OOM kill 的，兜底路径不变：supervisord 就地重启（autorestart，只重启进程）。
 
 
 # ── 领域与检索侧配置 ──
@@ -1217,12 +1250,17 @@ RERANK_TOP_K = env_int_min("RAG_RERANK_TOP_K", 20, 1)
 # mps ≈0.84s。torch 降档若嫌慢，调小 RAG_RECALL_LIMIT 或换回 http，而不是恢复截断。
 # 本键只剩一个派生职责：**RAG_RECALL_LIMIT 未显式设置时的跟随默认**（0=跟随）。
 RERANK_BATCH = env_int_min("RAG_RERANK_BATCH", 32, 1)  # padding 隔离下分数与批大小无关；候选<=20 单批一次过
-RERANK_MAX_LENGTH = env_int_min("RAG_RERANK_MAX_LENGTH", 384, 1)
+# 截断上限：**只对进程内 torch 备胎生效**（CrossEncoder 的 max_length）与 steps 的
+# "被截断"列。http 后端的 /rerank 契约没有 max_length 字段（infinity 只吃
+# query/documents/top_n），文档长度由服务端按模型自身上限截断 —— 2026-11-24 用户拍板：
+# 该配置项整体退役（RETIRED_ENV_KEYS），不再保留"配了却不生效"的旋钮；torch 备胎沿用
+# 历史 384 硬编码（现行生产 .env 走 http，此值只影响降档对拍）。
+RERANK_MAX_LENGTH = 384
 RERANK_ON = env_choice("RAG_RERANK_ON", "child", ("child", "parent"))
 PRELOAD_MODELS = env_bool("RAG_PRELOAD", True)  # api/serve 启动时后台预热模型与词典，首查询冷加载提前到启动期
 # 检索侧嵌入后端：torch=进程内（降档逃生口）；http=现成的 OpenAI 兼容嵌入服务（infinity
-# 单实例托管 bge-m3 + bge-reranker-v2-m3，2026-10-30 起 .env=http/http；本地 start.sh
-# _ensure_infinity 托管、容器 cmd_all 编排为第 4 进程）。**2026-11-10 嵌入服务化后 index
+# 单实例托管 bge-m3 + bge-reranker-v2-m3，2026-10-30 起 .env=http/http；本地与容器统一由
+# supervisord 编排（conf 直书 argv，2026-11-22 起）。**2026-11-10 嵌入服务化后 index
 # 的稠密重算同样走 http_embeddings**（index_preflight 合同三证 = infinity 可达 / served
 # 名单含 EMBED_MODEL_NAME / 嵌入身份可解——build 依赖服务在线）；别名快照收编路零重算；
 # 进程内 torch 只剩降档档位与 embedpairs 对拍基准。**重排同样已外置**：RAG_RERANK_BACKEND=
@@ -1254,7 +1292,7 @@ RERANK_MODEL_NAME = (os.getenv("RAG_RERANK_MODEL_NAME") or "bge-reranker-v2-m3")
 #   · Ollama：按服务端 OLLAMA_KEEP_ALIVE 自身策略（上游默认 5m）决定生成模型驻留/卸载；
 #   · 检索：懒加载，首次用到后在进程内常驻（不再每轮 release）；
 #   · Qdrant：自身配置管理。
-# 熔断没追上（采样滞后 / 瞬时分配）而被 OOM kill 时，仍由 entrypoint 进程级巡检就地重启。
+# 熔断没追上（采样滞后 / 瞬时分配）而被 OOM kill 时，仍由 supervisord 就地重启（autorestart）。
 # RAG_PRELOAD=0 仍表示启动不预热（懒加载，进程自身行为，与编排无关）。
 # 生成模型的 GPU 层数（llama.cpp 的 -ngl，Ollama 暴露为 options.num_gpu）：
 #   空/auto = 不发该字段，全权交给 llama.cpp 原生动态分层：GPU 优先逐层装满显存
@@ -1283,6 +1321,12 @@ PARENT_MAX_TOKENS = env_int_min("RAG_PARENT_MAX_TOKENS", 512, 1)
 # 每个文档都抛 ValueError 让 process 全量失败（报错点还落在组件内部，指不到配置）。
 CHUNK_OVERLAP = env_int_min("RAG_CHUNK_OVERLAP", 32, 0)
 PARENT_MIN_TOKENS = env_int_min("RAG_PARENT_MIN_TOKENS", 192, 0)
+# Contextual Retrieval 第一档（A2，2026-11-19）：子块前拼「同一父块内的前文 N 字」。
+# 这份前缀同时进稠密/稀疏/重排输入（_index_text 与 rerank_text_for 同源），但**不进**
+# 生成上下文（plan_generation 读 parent_text）——只为召回/重排补指代，不把前文当答案。
+# 0 = 关闭（回到 contextual_text == child_text）。该值进切分指纹：切换 = 换一代分块，
+# 两代产物不混用；向量缓存按文本键自然区分（前缀变了就是新文本）。
+CONTEXTUAL_PREFIX_CHARS = env_int_min("RAG_CONTEXTUAL_PREFIX_CHARS", 120, 0)
 # （已删除）RAG_CHILD_MIN_TOKENS：子块最小长度由 overlap 与句子边界决定，全仓**零消费点**
 # 且早已从切分指纹 payload 移除（留在指纹里只会让"改它"触发一次无意义的全量重建）。
 # 2026-11-17 死码复审连解析一并删除；旧 .env 若有残留由 config-audit 的 RETIRED 名单具名报错。
@@ -1327,12 +1371,10 @@ EMBED_MODEL_PATH = os.getenv("RAG_EMBED_MODEL_PATH", "./models/bge-base-zh-v1.5"
 # torch 路径按 PATH 加载、http 路径按 NAME 请求，旧默认 torch=base/http=v2-m3 —— 未显式
 # 配置的部署里一切换后端重排结果就变、分数还不可比；耗时观测表也按 v2-m3 校准的。
 RERANK_MODEL_PATH = os.getenv("RAG_RERANK_MODEL_PATH", "./models/bge-reranker-v2-m3")
-# 创空间 entrypoint 把嵌入/重排权重下载放后台、并先启动服务：首查询会撞上下载窗口，
-# 旧行为直接抛"模型目录缺失或为空"。entrypoint 在真实下载时导出 RAG_WEIGHTS_BACKGROUND=1，
-# 加载侧据此轮询等待（RAG_MODEL_WAIT_SECS，默认 900s），下载明确失败才提前放弃；
-# 本地/离线命令不置位，缺模型依旧立即报错，不长等。
-WEIGHTS_BACKGROUND = env_bool("RAG_WEIGHTS_BACKGROUND", False)
-MODEL_WAIT_SECS = env_int_min("RAG_MODEL_WAIT_SECS", 900, 0)
+# 权重供给归构建期（base 镜像 / tools/fetch_models.sh）：运行时**不等待、不下载**。
+# 旧实现曾在 entrypoint 后台下载窗口里 while + sleep(2) 轮询目录（RAG_WEIGHTS_BACKGROUND /
+# RAG_MODEL_WAIT_SECS，最长 900s）—— 自写等待已整体删除（2026-11-22）：目录不在就 fail-fast，
+# 由编排层（supervisord/平台）决定重启，进程内不睡。
 _ARTIFACTS_DIR = os.getenv("RAG_ARTIFACTS_DIR", "./artifacts")
 
 # ── 分块产物存储（2026-11-09 定型）：单表 JSON 文档库 ──
@@ -1389,6 +1431,12 @@ _RECORD_FIELDS = _RECORD_CORE_FIELDS | {SOURCE_FIELD}
 # （_source_filter）、比较器放行（_ALLOWED_CHUNK_FIELDS/_SOURCE_ALIASES）全部派生自它。
 # 旧写法是三份互不派生的字面量 —— 未来改一处漏两处，来源过滤会恒空命中且不报错（静默）。
 SOURCE_PAYLOAD_FIELDS = tuple(dict.fromkeys((SOURCE_FIELD, "source", "book")))
+# 召回阶段只取必要 payload：parent_text 占单条约 55% 字节，等 rerank 定 top_k 后再批量补。
+# RERANK_ON=parent 时重排前就需要 parent_text，调用点会按需把它加回选择器。
+RECALL_PAYLOAD_FIELDS = tuple(dict.fromkeys(
+    ("chunk_id", "child_text", "chunk_index", "total_chunks", "contextual_text",
+     "parent_id", "parent_chunk_count") + SOURCE_PAYLOAD_FIELDS
+))
 
 # ── 单轮效益台账（可选诊断，默认关闭）──────────────────────────────────────
 # 每轮一行 JSON（固定字段、追加式），摘要工具 tools/turn_stats.py。默认不开：项目不做
@@ -1412,8 +1460,33 @@ _JSONL_APPEND_LOCK = threading.Lock()
 # trace 是外部窗口（面板上面看时延瀑布），两者吃**同一份 fields**——口径永不分叉。
 RAG_OTLP_ENDPOINT = (os.getenv("RAG_OTLP_ENDPOINT") or "").strip()
 RAG_OTEL_SERVICE = (os.getenv("RAG_OTEL_SERVICE") or "").strip() or "rag-chatbot"
+# metrics 默认跟 traces 共用同一口（端点路径末段 traces→metrics，query 原样保留），
+# 也可显式 RAG_OTLP_METRICS_ENDPOINT 覆盖（含 traces 未开只想发 metrics 的场景）；
+# RAG_OTLP_METRICS=0 单独关掉 metrics，traces 不受影响。
+RAG_OTLP_METRICS = env_bool("RAG_OTLP_METRICS", True)
 _otel_state = {"tried": False, "tracer": None, "provider": None}
 _OTEL_INIT_LOCK = threading.Lock()
+_otel_metrics_state = {"tried": False, "meter": None, "provider": None, "instruments": None}
+_OTEL_METRICS_LOCK = threading.Lock()
+
+
+def _otel_metrics_endpoint():
+    """traces 端点 → metrics 端点：只替换路径末段，query/fragment 原样保留。
+
+    显式 RAG_OTLP_METRICS_ENDPOINT 优先。末段不是 traces 时不猜（猜错会把 metric
+    发到 traces 路径上，后端静默丢弃），交给显式配置。
+    """
+    explicit = (os.getenv("RAG_OTLP_METRICS_ENDPOINT") or "").strip()
+    if explicit:
+        return explicit
+    if not RAG_OTLP_ENDPOINT:
+        return ""
+    from urllib.parse import urlsplit, urlunsplit
+    parts = urlsplit(RAG_OTLP_ENDPOINT)
+    head, _, last = parts.path.rstrip("/").rpartition("/")
+    if last != "traces":
+        return ""
+    return urlunsplit((parts.scheme, parts.netloc, f"{head}/metrics", parts.query, parts.fragment))
 
 
 def _otel_tracer():
@@ -1450,7 +1523,9 @@ def _otel_tracer():
             ot_trace.set_tracer_provider(provider)
             _otel_state["provider"] = provider
             _otel_state["tracer"] = ot_trace.get_tracer(RAG_OTEL_SERVICE)
-            atexit.register(_otel_shutdown)
+            if not _otel_state.get("atexit"):
+                _otel_state["atexit"] = True
+                atexit.register(_otel_shutdown)
             log(f"🔭 OTel 观测已开 → {RAG_OTLP_ENDPOINT}（service={RAG_OTEL_SERVICE}）")
             return _otel_state["tracer"]
         except Exception as exc:
@@ -1458,65 +1533,198 @@ def _otel_tracer():
             return None
 
 
-def _otel_shutdown():
-    """atexit 兜底：把 BatchSpanProcessor 队列里未发的 span flush 出去再关导出线程。
-    shutdown 已含 flush（OTel 语义）；失败只告警——退出路径不许被观测反向拖死。"""
-    provider = _otel_state.get("provider")
-    if provider is None:
+def _otel_instruments(meter):
+    """一次性建好全部 instrument（名字/单位/标签口径集中在这里）。"""
+    return {
+        "turns": meter.create_counter(
+            "rag.turn.count", description="单轮完成数（按 status/done_reason）"),
+        "turn_duration": meter.create_histogram(
+            "rag.turn.duration", unit="s", description="整轮墙钟（检索 + 生成）"),
+        "phase_duration": meter.create_histogram(
+            "rag.phase.duration", unit="s", description="分段耗时（phase 属性区分）"),
+        "ttft": meter.create_histogram(
+            "rag.turn.ttft", unit="s", description="首字延迟"),
+        "tps": meter.create_histogram(
+            "rag.turn.tps", unit="{token}/s", description="服务端解码速率"),
+        "prompt_tokens": meter.create_histogram(
+            "rag.turn.prompt_tokens_est", unit="{token}", description="装配侧 prompt token 估算"),
+    }
+
+
+def _otel_meter():
+    """懒初始化 metrics：与 tracer 同款双检锁 + 失败一次即退场。
+
+    metrics 与 traces 独立：traces 没开也能单独发 metrics（显式给端点即可）。
+    端点默认由 traces 端点派生（末段 traces→metrics，见 _otel_metrics_endpoint）。"""
+    if _otel_metrics_state["meter"] is not None:
+        return _otel_metrics_state["meter"]
+    if not RAG_OTLP_METRICS or _otel_metrics_state["tried"]:
+        return None
+    endpoint = _otel_metrics_endpoint()
+    if not endpoint:
+        _otel_metrics_state["tried"] = True
+        if RAG_OTLP_ENDPOINT:
+            log("ℹ️  metrics 未启用：端点路径末段不是 traces，且未设 RAG_OTLP_METRICS_ENDPOINT")
+        return None
+    with _OTEL_METRICS_LOCK:
+        if _otel_metrics_state["meter"] is not None:
+            return _otel_metrics_state["meter"]
+        if _otel_metrics_state["tried"]:
+            return None
+        _otel_metrics_state["tried"] = True
+        from opentelemetry.exporter.otlp.proto.http.metric_exporter import (
+            OTLPMetricExporter,
+        )
+        from opentelemetry.sdk.metrics import MeterProvider
+        from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
+        from opentelemetry.sdk.resources import Resource
+        provider = MeterProvider(
+            resource=Resource.create({"service.name": RAG_OTEL_SERVICE}),
+            metric_readers=[PeriodicExportingMetricReader(OTLPMetricExporter(endpoint=endpoint))],
+        )
+        meter = provider.get_meter(RAG_OTEL_SERVICE)
+        _otel_metrics_state["instruments"] = _otel_instruments(meter)
+        _otel_metrics_state["provider"] = provider
+        _otel_metrics_state["meter"] = meter
+        if not _otel_state.get("atexit"):
+            _otel_state["atexit"] = True
+            atexit.register(_otel_shutdown)
+        log(f"📈 OTel metrics 已开 → {endpoint}（service={RAG_OTEL_SERVICE}）")
+        return meter
+
+
+def _otel_emit_metrics(fields: dict, phases: dict | None):
+    """把同一份 fields/phases 记成 metric：turn 计数/整轮时长/分段时长/首字/TPS。
+
+    属性只放低基数维度（status/done_reason/phase），query/error 原文不进标签。
+    """
+    meter = _otel_meter()
+    if meter is None:
         return
-    try:
-        provider.shutdown()
-    except Exception as exc:
-        log(f"⚠️  OTel provider.shutdown() 失败（退出收尾，忽略）: {type(exc).__name__}: {exc}")
+    instruments = _otel_metrics_state["instruments"] or {}
+    status = str(fields.get("status") or "unknown")
+    turn_attrs = {"status": status}
+    if fields.get("done_reason"):
+        turn_attrs["done_reason"] = str(fields.get("done_reason"))
+    instruments["turns"].add(1, turn_attrs)
+    turn_start = fields.get("turn_start")
+    if isinstance(turn_start, (int, float)):
+        instruments["turn_duration"].record(max(0.0, time.time() - float(turn_start)), turn_attrs)
+    ttft = fields.get("ttft_s")
+    if isinstance(ttft, (int, float)):
+        instruments["ttft"].record(float(ttft), {"status": status})
+    tps = fields.get("tps")
+    if isinstance(tps, (int, float)):
+        instruments["tps"].record(float(tps))
+    prompt_tokens = fields.get("prompt_tokens_est")
+    if isinstance(prompt_tokens, (int, float)):
+        instruments["prompt_tokens"].record(float(prompt_tokens))
+    if isinstance(phases, dict):
+        for name, rec in phases.items():
+            if not isinstance(rec, dict):
+                continue
+            start, end = rec.get("start"), rec.get("end")
+            if not isinstance(start, (int, float)) or not isinstance(end, (int, float)):
+                continue
+            phase_attrs = {"phase": name}
+            if "cache_hit" in rec:
+                phase_attrs["cache_hit"] = bool(rec["cache_hit"])
+            instruments["phase_duration"].record(max(0.0, float(end) - float(start)), phase_attrs)
 
 
-def otel_emit_turn(fields: dict):
+def _otel_shutdown():
+    """atexit 兜底：把 trace/metrics 两个 provider 的待发队列 flush 出去再关线程。
+    shutdown 已含 flush（OTel 语义）；失败只告警——退出路径不许被观测反向拖死。"""
+    for label, provider in (
+        ("trace", _otel_state.get("provider")),
+        ("metrics", _otel_metrics_state.get("provider")),
+    ):
+        if provider is None:
+            continue
+        try:
+            provider.shutdown()
+        except Exception as exc:
+            log(f"⚠️  OTel {label} provider.shutdown() 失败（退出收尾，忽略）: {type(exc).__name__}: {exc}")
+
+
+def otel_emit_turn(fields: dict, phases: dict | None = None):
     """单轮 trace：直接吃 record_turn_stats 的同一份 fields（口径单一真相，不二次加工）。
 
-    span 名 rag.turn；起止时间回溯式——start = fields.turn_start（run_turn 的 started），
-    end = 现在。为什么回溯而不是 try/finally 包正文：Stop 中断走 GeneratorExit，硬包
-    全函数要整体缩进改写（约一百行），风险大于收益；且"未完成的轮既不落台账也不落
-    trace"与既有口径一致。失败只告警不抛（与 record_turn_stats 同）。"""
-    tracer = _otel_tracer()
-    if tracer is None:
-        return
-    try:
-        from opentelemetry.trace import Status, StatusCode
+    span 树是**轮末回溯式**构造的：先建父 span `rag.turn`（start = fields.turn_start，
+    end = 现在），再把 fields.phases 里记录的相对秒换算成绝对时间，逐个补建子 span。
+    为什么不在运行中开 live span：run_turn 是 generator，Stop 走 GeneratorExit，
+    要把 span 生命周期绑进正文就得整体 try/finally 改写（约一百行）；而"未完成的轮
+    既不落台账也不落 trace"本就是既定口径，回溯构造与它严格同义。
 
-        start_ns = int(
-            (fields.get("turn_start")
-             or (time.time() - float(fields.get("retrieval_elapsed") or 0)
-                 - float(fields.get("gen_elapsed") or 0))) * 1e9
-        )
-        attrs = {
-            "turn.status": fields.get("status"),
-            "turn.num_ctx": fields.get("num_ctx"),
-            "turn.request_predict": fields.get("request_predict"),
-            "turn.history_turns": fields.get("history_turns"),
-            "turn.rewrite_used": bool(fields.get("rewrite_used")),
-            "turn.retrieval_s": fields.get("retrieval_elapsed"),
-            "turn.gen_s": fields.get("gen_elapsed"),
-            "turn.prompt_tokens_est": fields.get("prompt_tokens_est"),
-            "turn.history_tokens": fields.get("history_tokens"),
-            "turn.context_tokens": fields.get("context_tokens"),
-            "turn.over_window": fields.get("over_window"),
-            "turn.answer_chars": fields.get("answer_chars"),
-            "turn.ttft_s": fields.get("ttft_s"),
-            "turn.tps": fields.get("tps"),
-            "turn.prefill_ratio": fields.get("prefill_ratio"),
-            "turn.done_reason": fields.get("done_reason") or "",
-            "turn.error": fields.get("error") or "",
-        }
-        # OTel 属性值必须是标量/同形单层列表：None 一律剔除（"未知"不写成 0/""）。
-        attrs = {k: v for k, v in attrs.items() if v is not None}
-        span = tracer.start_span("rag.turn", start_time=start_ns, attributes=attrs)
-        if fields.get("status") == "done":
-            span.set_status(Status(StatusCode.OK))
-        else:
-            span.set_status(Status(StatusCode.ERROR, description=str(fields.get("error") or "")[:300]))
-        span.end(end_time=int(time.time() * 1e9))
+    子 span 的父子关系取自 phases 里的 parent 字段（retrieve.* 挂 retrieve，prefill/
+    decode 挂 generate），缺省挂 rag.turn；时间戳与台账同源，不在 emit 侧重新计时。
+    traces 与 metrics 各自懒初始化、各自可关；任何一路失败都只告警不抛（与
+    record_turn_stats 同）——观测不许把一轮对话拖崩。"""
+    tracer = _otel_tracer()
+    try:
+        phases = phases if phases is not None else fields.get("phases")
+        if tracer is not None:
+            from opentelemetry.trace import Status, StatusCode, set_span_in_context
+
+            start_ns = int(
+                (fields.get("turn_start")
+                 or (time.time() - float(fields.get("retrieval_elapsed") or 0)
+                     - float(fields.get("gen_elapsed") or 0))) * 1e9
+            )
+            attrs = {
+                "turn.status": fields.get("status"),
+                "turn.num_ctx": fields.get("num_ctx"),
+                "turn.request_predict": fields.get("request_predict"),
+                "turn.history_turns": fields.get("history_turns"),
+                "turn.rewrite_used": bool(fields.get("rewrite_used")),
+                "turn.retrieval_s": fields.get("retrieval_elapsed"),
+                "turn.gen_s": fields.get("gen_elapsed"),
+                "turn.prompt_tokens_est": fields.get("prompt_tokens_est"),
+                "turn.history_tokens": fields.get("history_tokens"),
+                "turn.context_tokens": fields.get("context_tokens"),
+                "turn.over_window": fields.get("over_window"),
+                "turn.answer_chars": fields.get("answer_chars"),
+                "turn.ttft_s": fields.get("ttft_s"),
+                "turn.tps": fields.get("tps"),
+                "turn.prefill_ratio": fields.get("prefill_ratio"),
+                "turn.done_reason": fields.get("done_reason") or "",
+                "turn.error": fields.get("error") or "",
+                "turn.phase_count": len(phases) if isinstance(phases, dict) else 0,
+            }
+            # OTel 属性值必须是标量/同形单层列表：None 一律剔除（"未知"不写成 0/""）。
+            attrs = {k: v for k, v in attrs.items() if v is not None}
+            span = tracer.start_span("rag.turn", start_time=start_ns, attributes=attrs)
+            # ── 子 span：先父后子（按点名深度排序），父 span 必须先存在才能作为 context ──
+            spans = {}
+            if isinstance(phases, dict):
+                for name in sorted(phases, key=lambda n: (n.count("."), n)):
+                    rec = phases.get(name)
+                    if not isinstance(rec, dict):
+                        continue
+                    start, end = rec.get("start"), rec.get("end")
+                    if not isinstance(start, (int, float)) or not isinstance(end, (int, float)):
+                        continue
+                    parent_name = rec.get("parent") or ""
+                    parent = spans.get(parent_name, span)
+                    child_start = start_ns + int(float(start) * 1e9)
+                    child_end = max(child_start, start_ns + int(float(end) * 1e9))
+                    child = tracer.start_span(
+                        f"rag.{name}", context=set_span_in_context(parent), start_time=child_start,
+                    )
+                    child.set_attribute("rag.phase", name)
+                    if rec.get("cache_hit"):
+                        child.set_attribute("rag.query_cache_hit", True)
+                    child.end(end_time=child_end)
+                    spans[name] = child
+            if fields.get("status") == "done":
+                span.set_status(Status(StatusCode.OK))
+            else:
+                span.set_status(Status(StatusCode.ERROR, description=str(fields.get("error") or "")[:300]))
+            span.end(end_time=int(time.time() * 1e9))
+        # metrics 与 traces 吃同一份 fields/phases；traces 没开也照常发。
+        _otel_emit_metrics(fields, phases)
     except Exception as exc:
-        log(f"⚠️  trace 发送失败（不影响本轮）: {type(exc).__name__}: {exc}")
+        log(f"⚠️  trace/metrics 发送失败（不影响本轮）: {type(exc).__name__}: {exc}")
 
 
 def _rotate_jsonl(path, max_bytes, backups):
@@ -1564,7 +1772,8 @@ def record_turn_stats(fields: dict):
 # **只记成功收尾的 stage**。失败半截的构建不产生任何产物（chunks.json/meta 保持上一版、
 # 孤儿集合被清理），它的"耗时/命中分布"没有可比口径，硬记进台账只会污染 p50/p95；
 # 失败本身留在 rag.log（异常摘要 + 完整栈）里，不复述。
-# 摘要工具 tools/build_stats.py：复用率、缓存命中率、嵌入/写批吞吐、构造-往返分解。
+# 摘要工具 tools/build_stats.py：复用率、向量来源（clone/hybrid/http）、嵌入/写批吞吐、
+# 构造-往返分解。
 BUILD_STATS_ENABLED = env_bool("RAG_BUILD_STATS", True)
 BUILD_STATS_FILE = (os.getenv("RAG_BUILD_STATS_FILE") or "").strip() or os.path.join(_ARTIFACTS_DIR, "builds.jsonl")
 
@@ -1637,9 +1846,44 @@ _SERVER_FUSION_WARNED = False
 #   poison 60s（正常空召回本来就极罕见且确定，重查一次代价可控）。
 RAG_QUERY_CACHE_TTL = env_int_min("RAG_QUERY_CACHE_TTL", 60, 0)
 RAG_QUERY_CACHE_MAX = env_int_min("RAG_QUERY_CACHE_MAX", 64, 1)
-_QUERY_CACHE = None
-_QUERY_CACHE_NOTE_SHOWN = False
-_RAG_QUERY_CACHE_LOCK = threading.Lock()
+def _query_cache_lock():
+    """查询缓存的进程级锁（与缓存本体同寿命）。
+
+    缓存必须是进程级（见 _process_box：Streamlit 每轮重建模块），锁就必须同寿命：
+    锁留在模块级时，两个浏览器会话各自持**不同的锁**去改同一份 TTLCache —— cachetools
+    不是线程安全的（__getitem__ 会动 LRU 链表、__setitem__ 可能触发驱逐），跨会话并发
+    读写有真实竞态。锁与缓存一起放进盒子，才不会"锁了等于没锁"。
+    """
+    return _process_box("query_cache_lock", threading.Lock)
+
+
+def _process_box(name, factory):
+    """进程级单例盒子：跨 Streamlit「脚本重跑」存活（2026-11-22，换页治理配套）。
+
+    为什么必须有这一层：Streamlit 每次 rerun 都会新建 __main__ 模块并把脚本 exec 一遍
+    （script_runner 里的 module = _new_module("__main__")），所以本文件里**所有模块级
+    变量在 UI 下每轮交互都归零**。查询缓存若挂在模块变量上，等价于每轮新建一个空
+    TTLCache，跨轮永不命中（TTL 设多长都是摆设）；同理 _GPU_DETECTED / _MODEL_CTX_CACHE
+    也每轮重算。sys 是进程内唯一不会被替换掉的对象，盒子挂它上面：CLI 与 UI 两种跑法
+    语义一致，不引入新依赖，也不需要 st.cache_resource（CLI 下没有 st）。
+
+    factory 只在首次构造时调用；返回 None 也算"已构造"（缺 cachetools 时不再反复重试）。
+    """
+    box = getattr(sys, "_rag_process_box", None)
+    if box is None:
+        box = {}
+        sys._rag_process_box = box
+    if name not in box:
+        box[name] = factory()
+    return box[name]
+
+
+def _build_query_cache():
+    try:
+        from cachetools import TTLCache
+    except ImportError:
+        return None
+    return TTLCache(maxsize=RAG_QUERY_CACHE_MAX, ttl=RAG_QUERY_CACHE_TTL)
 
 
 def _query_cache():
@@ -1647,31 +1891,70 @@ def _query_cache():
     缺包/异常只降级（返回 None = 缓存整体退场）——查询缓存是增收益位不是正确性
     依赖，语义上永远可以不命中，不许它成为第二轮故障源。
 
-    建立本身走 _RAG_QUERY_CACHE_LOCK 双检：无锁时两线程同时首查会各建一份 TTLCache，
-    后写者覆盖前写者——先返回的线程拿着被弃实例当缓存用，两份缓存读数短暂分叉。
+    实例存**进程级盒子**（_process_box）而非模块变量：模块变量在 Streamlit 下每轮
+    rerun 归零，缓存会变成"每轮一个空缓存"，永远不命中（见 _process_box 注释）。
     读路径（get/deepcopy）不持锁：TTLCache 自身操作是原子性的（GIL 下 dict 级），
-    锁只保护"建"与"换"，不为每次命中付锁价。"""
-    global _QUERY_CACHE, _QUERY_CACHE_NOTE_SHOWN
-    if _QUERY_CACHE is None and RAG_QUERY_CACHE_TTL:
-        with _RAG_QUERY_CACHE_LOCK:
-            if _QUERY_CACHE is None and RAG_QUERY_CACHE_TTL:
-                try:
-                    from cachetools import TTLCache
-                except ImportError:
-                    if not _QUERY_CACHE_NOTE_SHOWN:
-                        _QUERY_CACHE_NOTE_SHOWN = True
-                        log("⚠️  cachetools 未安装：查询级缓存退场（检索照常逐轮直查）")
-                    return None
-                _QUERY_CACHE = TTLCache(maxsize=RAG_QUERY_CACHE_MAX, ttl=RAG_QUERY_CACHE_TTL)
-                if not _QUERY_CACHE_NOTE_SHOWN:
-                    _QUERY_CACHE_NOTE_SHOWN = True
-                    log(f"🟢 查询缓存已开：TTL {RAG_QUERY_CACHE_TTL}s，容量 {RAG_QUERY_CACHE_MAX} 条")
-    return _QUERY_CACHE
+    锁只保护"建"，不为每次命中付锁价。"""
+    if not RAG_QUERY_CACHE_TTL:
+        return None
+    with _query_cache_lock():
+        cache = _process_box("query_cache", _build_query_cache)
+    note = _process_box("query_cache_note", dict)
+    if cache is None:
+        if not note.get("warned"):
+            note["warned"] = True
+            log("⚠️  cachetools 未安装：查询级缓存退场（检索照常逐轮直查）")
+        return None
+    if not note.get("ready"):
+        note["ready"] = True
+        log(f"🟢 查询缓存已开：TTL {RAG_QUERY_CACHE_TTL}s，容量 {RAG_QUERY_CACHE_MAX} 条（进程级，跨 rerun 存活）")
+    return cache
 _RECALL_LIMIT_RAW = env_int("RAG_RECALL_LIMIT", 0)
 if _RECALL_LIMIT_RAW < 0:
     raise ValueError(f"环境变量 RAG_RECALL_LIMIT={_RECALL_LIMIT_RAW!r} 不能为负数（0 表示跟随 RAG_RERANK_TOP_K，当前 {RERANK_TOP_K}）")
 RECALL_LIMIT = _RECALL_LIMIT_RAW or RERANK_TOP_K
 DEDUP_BY_PARENT = env_bool("RAG_DEDUP_BY_PARENT", True)
+
+# ── 图谱通道（必选，Kùzu 嵌入式图库）──────────────────────────────────────────
+# 2026-11-22 决策：Graph 是必选第三路，但不再自写 HTTP 服务；Kùzu 是外部嵌入式
+# 图数据库（单文件，Cypher），随应用进程打开。缺图/异代/查询失败 = 本轮失败。
+GRAPH_DB = os.path.join(_ARTIFACTS_DIR, "graph.kuzu")  # Kùzu 单文件；无自写服务
+GRAPH_MANIFEST_JSON = os.path.join(_ARTIFACTS_DIR, "graph_manifest.json")
+GRAPH_DB_VERSION = 3  # v3: Kùzu 嵌入式；chunk/aliases/code/DB meta 同代校验
+
+
+def _kuzu():
+    """外部图库 Kùzu 的唯一导入点。本地开发允许 .deps 兜底；生产由 requirements 安装。"""
+    try:
+        import kuzu  # noqa: PLC0415 - 惰性导入，CLI 不需要图库时不加载
+        return kuzu
+    except ImportError:
+        _deps = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".deps")
+        if _deps not in sys.path:
+            sys.path.insert(0, _deps)
+        import kuzu  # noqa: PLC0415
+        return kuzu
+# RRF 里的图谱权重：低于双路默认 1.0，先让图谱"只补漏、不抢戏"；按 eval 消融再调。
+GRAPH_WEIGHT = env_float_min("RAG_GRAPH_WEIGHT", 0.45, 0.0)
+# 单次查询最多返回多少条图谱候选（进 RRF 前）。24 ≈ 双路各 10 条的量级。
+GRAPH_TOP_K = env_int_min("RAG_GRAPH_TOP_K", 24, 1)
+# 查询命中实体上限：防"长问句里几十个人名"把图扩展打成全表扫描。
+GRAPH_MAX_ENTITIES = env_int_min("RAG_GRAPH_MAX_ENTITIES", 6, 1)
+# 图通道软超时：只约束服务内 Python/sqlite 组合段；超时按 fail-closed 处理（本轮失败）。
+# 40ms 在冷启动/并发下会误伤；250ms 仍远低于一次 rerank，给本地 SQLite 足够余量。
+GRAPH_TIMEOUT_MS = env_int_min("RAG_GRAPH_TIMEOUT_MS", 1000, 1)
+# 熔断：连续失败 N 次后整体关闭 COOLDOWN 秒，再半开探测。图坏了不能拖垮问答。
+GRAPH_BREAKER_FAILS = env_int_min("RAG_GRAPH_BREAKER_FAILS", 3, 1)
+GRAPH_BREAKER_COOLDOWN_S = env_int_min("RAG_GRAPH_BREAKER_COOLDOWN_S", 60, 1)
+# 高频实体降权阈值：df/N 超过它（如"共产党""中国"）权重压到 1/5，避免图通道被通用词灌满。
+GRAPH_MAX_DF_RATIO = env_float_min("RAG_GRAPH_MAX_DF_RATIO", 0.35, 0.01)
+# 共现边入图门槛：至少在 N 个父块里一起出现才算关系（1 次共现 = 噪声）。
+GRAPH_BUILD_MIN_PAIR = env_int_min("RAG_GRAPH_BUILD_MIN_PAIR", 2, 1)
+GRAPH_BUILD_MAX_COMMUNITIES = env_int_min("RAG_GRAPH_BUILD_MAX_COMMUNITIES", 400, 1)
+# 自动实体挖掘：别名表只覆盖 35 个规范名，靠它撑不起关系图。用"称谓/机构/事件"
+# 后缀模式从语料里补人、组织、事件；只收高频词，且与人工词表去重。0 = 只用手工词表。
+GRAPH_BUILD_MINE_MIN = env_int_min("RAG_GRAPH_BUILD_MINE_MIN", 4, 1)
+GRAPH_BUILD_MINE_LIMIT = env_int_min("RAG_GRAPH_BUILD_MINE_LIMIT", 400, 0)
 # 原值"为这个句子生成表示以用于检索相关文章："（bge 官方查询指令）；按全裸 prompt 配置置空走裸查询嵌入。
 BGE_QUERY_INSTRUCTION = os.getenv("RAG_EMBED_QUERY_INSTRUCTION", "")
 DENSE_VECTOR_NAME = "dense"
@@ -1761,33 +2044,14 @@ def _model_dir_ready(path):
     return bool(path) and os.path.isdir(path) and bool(os.listdir(path))
 
 
-def _wait_for_weights(path):
-    """后台下载权重时轮询等待目录就绪；返回 True=可用。entrypoint 用 目录.part → 清单
-    齐备后原子改名，故最终目录一出现即完整；下载明确失败会写 /tmp/model-download.status
-    =failed，据此提前放弃，不白等到超时。"""
-    _deadline = time.monotonic() + MODEL_WAIT_SECS
-    _told = False
-    while True:
-        if _model_dir_ready(path):
-            return True
-        try:
-            with open("/tmp/model-download.status", encoding="utf-8") as f:
-                if f.read().strip() == "failed":
-                    return False
-        except OSError:
-            pass
-        if time.monotonic() >= _deadline:
-            return False
-        if not _told:
-            log(f"⏳ 权重尚未就绪（{path}），等待 entrypoint 后台下载完成（最多 {MODEL_WAIT_SECS}s）…")
-            _told = True
-        time.sleep(2)
-
-
 def _require_model_dir(path, what, hint):
+    """模型目录检查：**只判断，不等待**（fail-fast）。
+
+    旧实现会在 entrypoint 后台下载时 while + sleep(2) 轮询目录出现（最长 900s）——
+    那是自己写等待，已删。权重供给归构建期（base 镜像/tools/fetch_models.sh）；目录
+    不在就是没准备好，立刻抛出带下一步动作的错误，由编排层决定是否重启，不在进程里睡。
+    """
     if _model_dir_ready(path):
-        return path
-    if WEIGHTS_BACKGROUND and MODEL_WAIT_SECS > 0 and _wait_for_weights(path):
         return path
     raise RuntimeError(f"{what}模型目录缺失或为空: {path!r} —— {hint}")
 
@@ -2084,6 +2348,8 @@ read_document_text = read_book_text  # 通用别名；保留 read_book_text 以�
 # normalize_text/_opencc 必须在这里：read_book_text 只是**调用**它们，改归一化实现
 # （换清洗项、换 OpenCC 配置语义）不改 read_book_text 的源码 —— 漏掉就是"改了归一化、
 # 指纹不动、旧分块静默沿用"（fix_quotes 早已在列，两者是同一层的实现）。
+# _contextual_text：A2 前文前缀规则；它改 contextual_text 原文（入库文本），漏掉就是
+# "改了前缀口径、指纹不动、旧向量静默复用"。
 _CHUNKING_CODE_UNITS = (
     "fix_quotes",
     "read_book_text",
@@ -2092,6 +2358,7 @@ _CHUNKING_CODE_UNITS = (
     "_hierarchical_split",
     "_token_counter",
     "_merge_tiny_parents",
+    "_contextual_text",
 )
 
 
@@ -2138,7 +2405,7 @@ def _chunking_config_fingerprint():
             f"也就无法判断分块/索引是否新鲜（重跑 process 与 index 都需要这个目录，"
             f"先恢复权重：本地看 RAG_EMBED_MODEL_PATH，创空间看运行日志的权重下载行）"
         )
-    payload = { "child_max_tokens": CHILD_MAX_TOKENS, "parent_max_tokens": PARENT_MAX_TOKENS, "parent_min_tokens": PARENT_MIN_TOKENS, "chunk_overlap": CHUNK_OVERLAP, "normalize_quotes": NORMALIZE_QUOTES, "text_opencc": TEXT_OPENCC, "ftfy_fix": json.dumps(FTFY_FIX, sort_keys=True), "embed_model": EMBED_MODEL_PATH, "embed_model_content": _model_content,         # 分块组件版本：升级它会改变切分边界，漏掉就会让"产物过期"不被发现（组件版本进指纹的通用理由；曾指涉已退场的 sentencex）
+    payload = { "child_max_tokens": CHILD_MAX_TOKENS, "parent_max_tokens": PARENT_MAX_TOKENS, "parent_min_tokens": PARENT_MIN_TOKENS, "chunk_overlap": CHUNK_OVERLAP, "contextual_prefix_chars": CONTEXTUAL_PREFIX_CHARS, "normalize_quotes": NORMALIZE_QUOTES, "text_opencc": TEXT_OPENCC, "ftfy_fix": json.dumps(FTFY_FIX, sort_keys=True), "embed_model": EMBED_MODEL_PATH, "embed_model_content": _model_content,         # 分块组件版本：升级它会改变切分边界，漏掉就会让"产物过期"不被发现（组件版本进指纹的通用理由；曾指涉已退场的 sentencex）
         "splitter": _package_version("semantic-text-splitter"), "chunking_code": _chunking_code_fingerprint(), }
     blob = json.dumps(payload, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16], payload
@@ -2398,6 +2665,18 @@ def _chunk_worker_tokenizer():
     return tok
 
 
+def _contextual_text(child_text, parent_text, offset, prefix_chars):
+    """A2：父块内前文前缀（只取**同一父块内**、本块之前的文字）。
+
+    offset = child_text 在 parent_text 中的起始下标。offset <= 0（父块首块/定位失败）
+    不加前缀：既没有"前文"，也绝不跨父块硬拼上一块的尾巴 —— 那会把另一个主题的
+    句子混进向量，召回变好只是巧合。prefix_chars <= 0 时原样返回（功能关闭）。
+    """
+    if prefix_chars <= 0 or offset <= 0:
+        return child_text
+    return parent_text[max(0, offset - prefix_chars):offset] + child_text
+
+
 def _chunk_one_document(job):
     """单文档分块（串行/并行共用**同一份实现**）：命中缓存即返回缓存块，缺失才分块并
     **自己写自己那份缓存**（各自写各自的文件，主进程只汇总）。
@@ -2439,8 +2718,19 @@ def _chunk_one_document(job):
             if parent_text not in parent_ids:
                 parent_ids[parent_text] = f"{source_name}_p{len(parent_ids)}"
         doc_chunks = []
+        # 前缀定位游标按父块单调前移：overlap 让下一块起点落在上一块内部，所以游标只
+        # 前进到"上一块起点 + 1"，不能跳到上一块末尾（否则会漏掉重叠区起点）。
+        parent_cursor: dict = {}
         for chunk_idx, (child_text, parent_text) in enumerate(kept):
-            chunk_dict = { "child_text": child_text, "parent_text": parent_text, "chunk_index": chunk_idx, "total_chunks": len(kept), "parent_id": parent_ids[parent_text], "parent_chunk_count": 0, "contextual_text": child_text, "id": f"{source_name}_{chunk_idx}", }
+            start = parent_cursor.get(parent_text, 0)
+            offset = parent_text.find(child_text, start)
+            if offset < 0:
+                # 子块恒为父块子串（trim=False）；万一定位失败退回首次出现 —— 前缀可能
+                # 偏一点，但绝不因此丢块/报错（缓存是增收益位，分块是正确性底座）。
+                offset = parent_text.find(child_text)
+            if offset >= 0:
+                parent_cursor[parent_text] = offset + 1
+            chunk_dict = { "child_text": child_text, "parent_text": parent_text, "chunk_index": chunk_idx, "total_chunks": len(kept), "parent_id": parent_ids[parent_text], "parent_chunk_count": 0, "contextual_text": _contextual_text(child_text, parent_text, offset, CONTEXTUAL_PREFIX_CHARS), "id": f"{source_name}_{chunk_idx}", }
             chunk_dict[SOURCE_FIELD] = source_name
             doc_chunks.append(chunk_dict)
         _save_doc_chunks(source_name, sha, fingerprint, doc_chunks)
@@ -3116,9 +3406,10 @@ def _index_text(rec):
 
     为什么必须是同一份：`contextual_text` 与 `child_text` 是两个字段（`_PAYLOAD_SPEC`
     各存一份），旧代码稠密取前者、稀疏取后者、stages 的缓存键又写成
-    `contextual_text or child_text` 的兜底 —— 三份规则。两者今天逐字相同，所以差异
-    一直被掩盖；一旦分叉，**同一个点的稠密与稀疏向量就描述了不同文本**，检索静默
-    变差且无处可查。这里把规则收敛成一份，缺字段直接报错而不是悄悄换字段。
+    `contextual_text or child_text` 的兜底 —— 三份规则。两者今天只在 A2 前缀处不同
+    （contextual_text = 父块内前文 + child_text），一旦再分叉，**同一个点的稠密与
+    稀疏向量就描述了不同文本**，检索静默变差且无处可查。这里把规则收敛成一份，
+    缺字段直接报错而不是悄悄换字段。
     """
     text = rec.get("contextual_text")
     if not isinstance(text, str):
@@ -3426,7 +3717,7 @@ def _current_alias_target(client, alias=COLLECTION_ALIAS):
 
 # ── 发布契约：索引清单的读写 ──────────────────────────────────────────────────
 def _qdrant_storage_root():
-    """Qdrant 本地存储目录：与 cmd_all 启动 qdrant 时设的 QDRANT__STORAGE__STORAGE_PATH
+    """Qdrant 本地存储目录：与 supervisord 启动 qdrant 时设的 QDRANT__STORAGE__STORAGE_PATH
     **同源**（env 优先，默认 <项目根>/storage）。verify-build 完全离线，判断"集合有没有
     随镜像带上"只能看这个目录 —— 读 Qdrant 存储布局是唯一不连服务的判据。"""
     env_path = (os.getenv("QDRANT__STORAGE__STORAGE_PATH") or "").strip()
@@ -3438,7 +3729,7 @@ def _qdrant_storage_root():
 def _qdrant_snapshots_dir():
     """Qdrant 快照根目录：服务端默认 ./snapshots（相对 **Qdrant 进程** CWD）。
 
-    本仓 Qdrant 由 start.sh/cmd_all 从项目根启动（CWD = 项目根），index 与之同 CWD，
+    本仓 Qdrant 由 supervisord（conf 直书 argv）从项目根启动（CWD = 项目根），index 与之同 CWD，
     两端眼中的目录一致 —— shard 快照克隆（build_index 收编路）的硬链/拷贝必须落到
     snapshots/<目标集合>/shards/<id>/ 下：服务端 recover 的 location 只按"目标集合
     自己的快照目录 + 裸文件名"解析（2026-11-10 实证；绝对路径/相对路径表达式全 404）。
@@ -3515,6 +3806,211 @@ def read_index_manifest():
     return manifest
 
 
+# ── 构建期向量缓存（内容哈希 → 稠密向量）─────────────────────────────────────
+# 为什么需要它：clone 闸门要求整库切分/词表/身份全同（见 build_index 的收编闸门），
+# 语料改一个字就退化成 21255 条全量 HTTP。缓存把「位置式重建」解耦成「按文本取向量」：
+# 同一身份下同文本必然同向量，于是改一篇只补算那一篇的块。
+#
+# 三条硬约束（写在这里，防止后来者"优化"掉正确性）：
+#   ① 键里只放「身份 + 真正被嵌入的文本」（_index_text），**不放** chunk_id/source/
+#      build_id/chunk_fingerprint —— 放任何一个，改文件名或重跑 process 就整库 miss；
+#   ② 身份进键（content_key/code_key/dtype/dim）：换模型、升 infinity、改嵌入客户端
+#      链路、切 fp16/fp32 都必须换 epoch，绝不跨代混用向量；
+#   ③ 缓存是加速位不是正确性来源：损坏/只读/写失败一律降级为全量 HTTP，绝不挡构建。
+# 存储选 stdlib sqlite3（与 artifacts/chunks.db 同一套 WAL + busy_timeout 范式），
+# 不引入 diskcache/Redis：缓存可整体删除，失败域与产物库隔离。
+VECTOR_CACHE_FILE = (os.getenv("RAG_VECTOR_CACHE_FILE") or "").strip() or os.path.join(_ARTIFACTS_DIR, "vector_cache.sqlite3")
+VECTOR_CACHE_ENABLED = env_bool("RAG_VECTOR_CACHE", True)
+# IN (...) 的批量上限：SQLite 老版本的 SQLITE_MAX_VARIABLE_NUMBER 默认 999，取 500 留余量。
+_VECTOR_CACHE_LOOKUP_BATCH = 500
+
+
+def _vector_cache_key(epoch, text):
+    """内容键 = sha256(epoch \\0 text)；\\0 把身份段与文本段分开，杜绝拼接歧义。"""
+    return hashlib.sha256((epoch + "\x00" + text).encode("utf-8")).hexdigest()
+
+
+def _vector_cache_epoch(identity, dim):
+    """一代向量的身份串：任何一项变化都换 epoch（旧代由 gc 回收）。"""
+    return (
+        f"{identity.get('content_key')}|{identity.get('code_key')}|"
+        f"{identity.get('dtype')}|{int(dim)}"
+    )
+
+
+class _VectorCache:
+    """artifacts/vector_cache.sqlite3：key → float32 blob。
+
+    对外只做「按内容键批量取 bytes / 批量写 bytes / 回收旧代与过期文本」，numpy
+    编解码留在 build_index（这一层不 import numpy，保持存储与推理解耦）。所有方法
+    都不抛：失败时置 enabled=False 并只告警一次，调用方看到的就是"全部 miss"。
+    """
+
+    def __init__(self, epoch, path=None):
+        self.epoch = epoch
+        self.path = path or VECTOR_CACHE_FILE
+        self.conn = None
+        self.enabled = VECTOR_CACHE_ENABLED
+        self._warned = False
+        # 本次构建起点：prune 只删"这之前写入且本次没续命"的行，构建中别的进程写的
+        # 行（时钟正常时 ts ≥ 起点）不会被误删。
+        self._started = time.time()
+
+    def _warn(self, message):
+        if not self._warned:
+            self._warned = True
+            log(f"⚠️  向量缓存不可用（本次构建继续，按全量重算处理）: {message}")
+
+    def _connect(self):
+        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        conn = sqlite3.connect(self.path, timeout=30)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS vec("
+            "key TEXT PRIMARY KEY, epoch TEXT NOT NULL, dim INTEGER NOT NULL, "
+            "vec BLOB NOT NULL, ts REAL NOT NULL)"
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS vec_epoch ON vec(epoch)")
+        return conn
+
+    def _open(self):
+        if not self.enabled:
+            return None
+        if self.conn is not None:
+            return self.conn
+        try:
+            self.conn = self._connect()
+        except sqlite3.DatabaseError as exc:
+            # 坏库：改名留档（可供排查），再重建一次。只尝试一次，失败就本次禁用。
+            if self.conn is not None:
+                with contextlib.suppress(sqlite3.Error):
+                    self.conn.close()
+            self.conn = None
+            if not os.path.exists(self.path):
+                # 打不开且文件根本没建出来（典型：目录只读/不可写），不是"损坏"。
+                self._warn(f"无法创建或打开（{type(exc).__name__}: {exc}）")
+                self.enabled = False
+                return None
+            stale = f"{self.path}.corrupt-{int(time.time())}"
+            try:
+                os.replace(self.path, stale)
+                for suffix in ("-wal", "-shm"):
+                    with contextlib.suppress(OSError):
+                        os.remove(self.path + suffix)
+                self.conn = self._connect()
+                self._warn(f"库文件损坏（{type(exc).__name__}: {exc}），已改名 {stale} 并重建")
+            except (sqlite3.Error, OSError) as exc2:
+                self._warn(f"库文件损坏且无法重建（{type(exc2).__name__}: {exc2}）")
+                self.enabled = False
+                self.conn = None
+        except (sqlite3.Error, OSError) as exc:
+            self._warn(f"{type(exc).__name__}: {exc}")
+            self.enabled = False
+            self.conn = None
+        return self.conn
+
+    def get_many(self, keys, dim):
+        """{key: float32 bytes}；长度不符的行跳过（当 miss，不删不抛）。"""
+        out = {}
+        conn = self._open()
+        if conn is None:
+            return out
+        expected = int(dim) * 4
+        try:
+            for start in range(0, len(keys), _VECTOR_CACHE_LOOKUP_BATCH):
+                batch = keys[start:start + _VECTOR_CACHE_LOOKUP_BATCH]
+                placeholders = ",".join("?" * len(batch))
+                for key, blob in conn.execute(
+                    # 占位符只由 "?" 拼成，键值全走参数绑定 —— 不是注入面（S608 误报）。
+                    f"SELECT key, vec FROM vec WHERE key IN ({placeholders})", batch,  # noqa: S608
+                ):
+                    if isinstance(blob, (bytes, bytearray)) and len(blob) == expected:
+                        out[key] = bytes(blob)
+        except sqlite3.DatabaseError as exc:
+            self._warn(f"读取失败（{type(exc).__name__}: {exc}），剩余部分按 miss 处理")
+            self.enabled = False
+        return out
+
+    def put_many(self, rows):
+        """rows: iterable[(key, float32 bytes, dim)]；单事务写入，失败即停用。"""
+        conn = self._open()
+        if conn is None:
+            return
+        rows = list(rows)
+        if not rows:
+            return
+        now = time.time()
+        try:
+            with conn:
+                conn.executemany(
+                    "INSERT INTO vec(key, epoch, dim, vec, ts) VALUES(?,?,?,?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET epoch=excluded.epoch, dim=excluded.dim, "
+                    "vec=excluded.vec, ts=excluded.ts",
+                    [(key, self.epoch, int(dim), blob, now) for key, blob, dim in rows],
+                )
+        except sqlite3.DatabaseError as exc:
+            self._warn(f"写入失败（{type(exc).__name__}: {exc}），后续补算不再落盘")
+            self.enabled = False
+
+    def prune(self, keep_keys):
+        """成功收尾后：给本次语料实际用到的键续命，删掉本代里已消失文本的旧行。
+
+        为什么需要：同一 epoch 里反复改语料/重切分会不断累积"历史文本"的向量，而
+        gc 只在换模型/精度时才动手 —— 不回收的话缓存会按重建次数线性长（整库级
+        重切分一次就多一份 87MB）。这里以"本次构建是否用过"为准，语义与缓存本身
+        一致：不在当前语料里的键，下次也命不中。
+
+        只删 ts < 本次构建起点的行（本次写入的 ts 更新、命中行在这里统一续命），
+        不做 VACUUM —— 删出来的页会被后续写入复用，每次构建重写整个文件不值得。
+        """
+        conn = self._open()
+        if conn is None:
+            return 0
+        keys = list(keep_keys)
+        now = time.time()
+        try:
+            with conn:
+                for start in range(0, len(keys), _VECTOR_CACHE_LOOKUP_BATCH):
+                    batch = keys[start:start + _VECTOR_CACHE_LOOKUP_BATCH]
+                    conn.execute(
+                        # 同上：占位符只由 "?" 拼成，键值走参数绑定（S608 误报）。
+                        f"UPDATE vec SET ts=? WHERE key IN ({','.join('?' * len(batch))})",  # noqa: S608
+                        [now, *batch],
+                    )
+                deleted = conn.execute(
+                    "DELETE FROM vec WHERE epoch=? AND ts < ?", (self.epoch, self._started),
+                ).rowcount
+            if deleted:
+                log(f"🧹 向量缓存回收过期文本 {deleted} 条（同代、本次语料未用到）")
+            return deleted
+        except sqlite3.DatabaseError as exc:
+            log(f"⚠️  向量缓存回收失败（不影响索引，可手动删 {self.path}）: {type(exc).__name__}: {exc}")
+            return 0
+
+    def gc(self):
+        """成功收尾后删掉其它 epoch（换模型/切精度后的旧代），并回收文件空间。"""
+        conn = self._open()
+        if conn is None:
+            return 0
+        try:
+            with conn:
+                deleted = conn.execute("DELETE FROM vec WHERE epoch != ?", (self.epoch,)).rowcount
+            if deleted:
+                conn.execute("VACUUM")
+                log(f"🧹 向量缓存回收旧代 {deleted} 条（当前 epoch {self.epoch[:12]}）")
+            return deleted
+        except sqlite3.DatabaseError as exc:
+            log(f"⚠️  向量缓存回收失败（不影响索引，可手动删 {self.path}）: {type(exc).__name__}: {exc}")
+            return 0
+
+    def close(self):
+        if self.conn is not None:
+            with contextlib.suppress(sqlite3.Error):
+                self.conn.close()
+            self.conn = None
+
+
 def build_index():
     import time
     import uuid
@@ -3567,10 +4063,11 @@ def build_index():
     #     optimizer 段改写重建 HNSW，平分边界查询召回次序跨跳漂移——同构克隆不写
     #     4/4 预取逐位，照抄写入 3/4 分叉即历跳漂移同形；点级 build_id 运行期无
     #     消费者，新 build 身份只进 manifest/集合名/台账）。
-    #   · http 全量重算：闸门不过（换模型/升服务/语料变/无旧库/凭证缺失/收编被关）时
-    #     的诚实路径：http_embeddings 按 EMBED_HTTP_BATCH 分批算齐全部点。中断不提供
-    #     断点分片（诚实降级：重跑代价 = 再走一遍收编门或重算；Phase 4 把检查点粒度
-    #     回到"upsert 即检查点"）。
+    #   · 内容哈希缓存 + HTTP 补算：闸门不过（换模型/升服务/语料变/无旧库/凭证缺失/收编被关）
+    #     时，先按 _index_text 查 artifacts/vector_cache.sqlite3，命中向量按位置回填（逐位复用），
+    #     未命中文本全库去重后分批 http 补算并即时落盘（见 _VectorCache）。缓存不可用/损坏
+    #     = 退化为旧的全量 HTTP，行为不变；中断不提供断点分片（重跑代价 = 再走一遍收编门或补算；
+    #     Phase 4 把检查点粒度回到"upsert 即检查点"）。
     #   · 空语料：0 点集合 + 切别名（合法边界，原实现语义不变）。
     identity = policy["identity"]
     http_batch = policy["http_batch"]
@@ -3592,6 +4089,9 @@ def build_index():
     _c_avg = _h_avg = None
     clone_src = None
     clone_meta: dict | None = None
+    vector_cache = None        # 仅 clone 拒绝后启用；成功收尾 prune+gc，finally close
+    vector_epoch = None
+    vector_keys = None         # 本次语料实际用到的内容键（成功收尾时据此回收同代旧行）
     embeddings = None          # 重算路 = 整块 float32 矩阵；收编/空语料路恒 None
     # 稠密维度：模型目录 config.json 的 hidden_size 无模型读法（三条供给路的共同防线）。
     # 读不出 → None，空语料/收编分支各自 fail-closed 报错；重算路用服务端实际输出回填。
@@ -3745,42 +4245,119 @@ def build_index():
         if clone_src:
             log(f"稠密收编闸门通过: {clone_src}（凭据 {clone_meta['credit']}，{total} 点零重算）")
         else:
-            log(f"稠密收编不适用（{'；'.join(_why)}）→ 服务全量重算（{total} 条）")
+            log(f"稠密收编不适用（{'；'.join(_why)}）→ 内容哈希缓存 + 服务补算（{total} 条）")
             vectors_source = "http"
             recompute_points = total
-    # ── http 全量重算（收编闸门不过时的稠密供给路径；收编/空语料路跳过整段）──────
-    if recompute_points:
-        log(f"批量生成 Embedding（服务端 {EMBED_URL} model={identity['model']} batch={http_batch} 条/请求）：共 {total} 条")
+    # ── 缓存查询 + HTTP 补算（收编闸门不过时的稠密供给路径；收编/空语料路跳过整段）──
+    if total and not clone_src and dense_dim is None:
+        # 模型目录读不出 hidden_size（自定义/裁剪目录）：缓存行的长度校验没有基准，
+        # 本次跳过缓存直接全量 HTTP，并在拿到结果后回填维度 —— 与接入缓存前逐字同形。
+        # 这里**不能**拿 None 去建 epoch（int(None) 直接抛），空语料/自定义模型都会踩。
+        log(
+            f"批量生成 Embedding（服务端 {EMBED_URL} model={identity['model']} batch={http_batch} 条/请求）："
+            f"共 {total} 条（本次不用向量缓存：模型目录读不出维度）"
+        )
         matrix_rows: list = []
         _last_prog = time.time()
         for _st in range(0, total, http_batch):
-            _texts = [_index_text(c) for c in all_chunks[_st:_st + http_batch]]
-            _vecs = http_embeddings(_texts, is_query=False)
+            _batch_texts = [_index_text(c) for c in all_chunks[_st:_st + http_batch]]
+            _vecs = http_embeddings(_batch_texts, is_query=False)
             matrix_rows.append(np.asarray(_vecs, dtype="float32"))
-            _done = _st + len(_texts)
+            _done = _st + len(_batch_texts)
             if _done == total or time.time() - _last_prog > 2.0:
                 log(f"  嵌入进度 {_done}/{total}（{time.time() - t0:.0f}s）")
                 _last_prog = time.time()
-        matrix = np.vstack(matrix_rows) if matrix_rows else np.zeros((0, dense_dim or 0), dtype="float32")
-        # 嵌入阶段墙钟到这里的分界：收编路 ≈ 克隆耗时；重算路含全部 HTTP 往返。
-        # 写批墙钟分开记（_write_wall），台账里两段独立可读——"慢"要能指认到哪个阶段。
+        matrix = np.vstack(matrix_rows) if matrix_rows else np.zeros((0, 0), dtype="float32")
         _embed_wall = time.time() - t0
         batch_size = http_batch
+        if matrix.shape[0] != total:
+            raise RuntimeError(f"向量条数 {matrix.shape[0]} 与分块数 {total} 不一致")
+        dense_dim = int(matrix.shape[1])
+        log(f"  模型目录读不出维度，回填服务端实测 {dense_dim}")
+        embeddings = matrix
+        del matrix, matrix_rows
+    elif total and not clone_src:
+        vector_epoch = _vector_cache_epoch(identity, dense_dim)
+        vector_cache = _VectorCache(vector_epoch)
+        _texts = [_index_text(c) for c in all_chunks]
+        _keys = [_vector_cache_key(vector_epoch, text) for text in _texts]
+        vector_keys = _keys
+        _hit_blobs = vector_cache.get_many(_keys, dense_dim)
+        matrix = np.empty((total, dense_dim), dtype="float32")
+        _hit_mask = [False] * total
+        _hits = 0
+        _bad_rows = 0
+        for _i, _key in enumerate(_keys):
+            _blob = _hit_blobs.get(_key)
+            if _blob is None:
+                continue
+            _arr = np.frombuffer(_blob, dtype="float32")
+            # 单行坏（长度不符/NaN/Inf）当 miss：不删、不抛，补算时会被覆盖写。
+            if _arr.shape != (dense_dim,) or not bool(np.isfinite(_arr).all()):
+                _bad_rows += 1
+                continue
+            matrix[_i] = _arr
+            _hit_mask[_i] = True
+            _hits += 1
+        _miss_idx = [_i for _i, _ok in enumerate(_hit_mask) if not _ok]
+        # 全库去重（不是批内）：同一段文本只算一次 HTTP，位置按 _text_positions 回填。
+        _text_positions: dict = {}
+        _order: list = []
+        for _i in _miss_idx:
+            _text = _texts[_i]
+            if _text not in _text_positions:
+                _text_positions[_text] = []
+                _order.append(_text)
+            _text_positions[_text].append(_i)
+        reuse_points, recompute_points = _hits, total - _hits
+        vectors_source = "hybrid" if _hits else "http"
+        log(
+            f"向量缓存: 命中 {_hits}/{total}（epoch {str(vector_epoch)[:12]}），"
+            f"需补算 {total - _hits} 条（去重后 {len(_order)} 条文本）"
+            + (f"；{_bad_rows} 条坏行按 miss 处理" if _bad_rows else "")
+        )
+        _http_used = False
+        _done = _hits
+        _last_prog = time.time()
+        for _st in range(0, len(_order), http_batch):
+            _batch = _order[_st:_st + http_batch]
+            _vecs = http_embeddings(_batch, is_query=False)
+            _rows = []
+            for _text, _vec in zip(_batch, _vecs):
+                _arr = np.asarray(_vec, dtype="float32")
+                # http_embeddings 已按模型目录校对过单批维度；这里守住"批间一致"。
+                if _arr.shape != (dense_dim,):
+                    raise RuntimeError(
+                        f"向量维度 {_arr.shape} 与模型目录声明的 ({dense_dim},) 不一致 ——"
+                        " 服务端换模型/池化，或模型目录与服务端口径漂移"
+                        "（排查 RAG_EMBED_MODEL_PATH 与 infinity 的模型目录）"
+                    )
+                for _i in _text_positions[_text]:
+                    matrix[_i] = _arr
+                _rows.append((_vector_cache_key(vector_epoch, _text), _arr.tobytes(), dense_dim))
+            # 算完即落盘：中途被杀，下次至少能复用已算部分（缓存是加速位，写失败只停用）。
+            vector_cache.put_many(_rows)
+            _http_used = True
+            _done += sum(len(_text_positions[_text]) for _text in _batch)
+            if _done == total or time.time() - _last_prog > 2.0:
+                log(f"  嵌入进度 {_done}/{total}（缓存命中 {_hits}；{time.time() - t0:.0f}s）")
+                _last_prog = time.time()
+        # 嵌入阶段墙钟到这里的分界：收编路 ≈ 克隆耗时；缓存/重算路含本地读 + HTTP 往返。
+        # 写批墙钟分开记（_write_wall），台账里两段独立可读——"慢"要能指认到哪个阶段。
+        _embed_wall = time.time() - t0
+        batch_size = http_batch if _http_used else None
         # 双重防线：条数与维度在入库前当场对账（服务端单批真伪已由 http_embeddings 的
         # 合同三查守住；这里守住"批间一致 + 模型目录声明一致"）。
         if matrix.shape[0] != total:
             raise RuntimeError(f"向量条数 {matrix.shape[0]} 与分块数 {total} 不一致")
-        if dense_dim is None:
-            dense_dim = int(matrix.shape[1])
-            log(f"  模型目录读不出维度，回填服务端实测 {dense_dim}")
-        elif matrix.shape[1] != dense_dim:
+        if matrix.shape[1] != dense_dim:
             raise RuntimeError(
                 f"向量维度 {matrix.shape[1]} 与模型目录声明的 {dense_dim} 不一致 ——"
                 "http_embeddings 单批已校对 hidden_size，这里再不一致意味着模型目录与服务端口径漂移，"
                 "排查 RAG_EMBED_MODEL_PATH 与 infinity 的模型目录"
             )
         embeddings = matrix
-        del matrix, matrix_rows
+        del matrix
 
     try:
         # ── 目标集合构造（三路共用）＋ 收编克隆 ─────────────────────────────────
@@ -3799,16 +4376,13 @@ def build_index():
                     if _not_present:
                         log(f"    （旧集合 {target_collection} 不存在：首次建库，略过删除）")
                     else:
-                        log(f"⚠️  delete_collection({target_collection}) 失败（非'不存在'）: {type(exc).__name__}: {exc}；2s 后重试一次")
-                        time.sleep(2)
-                        try:
-                            client.delete_collection(collection_name=target_collection)
-                        except Exception as exc2:
-                            raise RuntimeError(
-                                f"重建前的旧集合 {target_collection} 删除失败（{type(exc2).__name__}: {exc2}；已重试一次）"
-                                f"—— 旧集合仍在时同名 create 必然冲突，先手动清理："
-                                f"curl -X DELETE {QDRANT_HOST}:{QDRANT_PORT}/collections/{target_collection}"
-                            ) from exc2
+                        # 旧实现 sleep(2) 后手写重试一次（自写等待/重试已删，2026-11-22）：
+                        # 删不掉就是删不掉，带上下文立刻失败；让人看到真实根因再决定重跑。
+                        raise RuntimeError(
+                            f"重建前的旧集合 {target_collection} 删除失败（{type(exc).__name__}: {exc}）"
+                            f"—— 旧集合仍在时同名 create 必然冲突，先手动清理："
+                            f"curl -X DELETE {QDRANT_HOST}:{QDRANT_PORT}/collections/{target_collection}"
+                        ) from exc
             client.create_collection(
                 collection_name=target_collection,
                 vectors_config={DENSE_VECTOR_NAME: VectorParams(size=dense_dim, distance=Distance.COSINE)},
@@ -3820,24 +4394,10 @@ def build_index():
                 except Exception as exc:
                     log(f"    ⚠️  payload 索引 {field} 创建失败（过滤会退化为扫描）: {exc}")
 
-        def _wait_ready(coll, deadline=300.0):
-            """等 status=green 且 optimizer ok（收编克隆后、切别名前的硬要求；超时 fail-closed）。"""
-            _t_d = time.time() + deadline
-            _last = None
-            while True:
-                _info_s = client.get_collection(collection_name=coll)
-                _st = getattr(_info_s.status, "value", str(_info_s.status))
-                _opt = _info_s.optimizer_status
-                _ok = (_opt == "ok") if isinstance(_opt, str) else (isinstance(_opt, list) and bool(_opt) and _opt[0] == "ok")
-                _cur = f"status={_st} optimizer={_opt}"
-                if _cur != _last:
-                    log(f"    {_cur}")
-                    _last = _cur
-                if _st == "green" and _ok:
-                    return
-                if time.time() > _t_d:
-                    raise RuntimeError(f"集合 {coll} 在 {deadline:.0f}s 内未收敛（{_cur}）——拒绝切别名（fail-closed）")
-                time.sleep(2.0)
+        # 旧实现在克隆后 while + sleep(2) 轮询 status=green / optimizer ok（最长 300s）。
+        # 自写等待已删（2026-11-22）：recover_shard_snapshot(..., wait=True) 由 Qdrant 客户端
+        # 组件负责"服务端恢复完成才返回"，随后的 count/检索校验本就是 fail-closed 的数据面
+        # 证明——再加一层客户端轮询只是把组件的职责抄一遍。
 
         def _clone_into_target():
             """服务端 shard 快照克隆（收编核心；机制探针 2026-11-10 实证）：
@@ -3892,7 +4452,6 @@ def build_index():
                 # 消费（门禁/收编校验只查存在性；检索不读；指纹对账全在 manifest 层）——
                 # 原样继承 = 新旧集合物理逐位同源。新 build 身份由 manifest
                 # （build_id/集合名/migration 血统链）与台账承载。
-                _wait_ready(target_collection)
                 _info_c = client.get_collection(collection_name=target_collection)
                 _have = set(_info_c.payload_schema or {})
                 for _field in (SOURCE_FIELD, "parent_id"):
@@ -3940,7 +4499,7 @@ def build_index():
         # 写批机器只在 http 全量重算路跑（2026-11-10）：克隆路的点与 build_id 都已在
         # clone 内就位，空语料路无点可写 —— batch_starts 置空，并发池对空批自然 no-op，
         # 台账的 write 字段记空值；不变量段照旧用 count 复核点数（克隆后 = total）。
-        batch_starts = list(range(0, total, WRITE_BATCH)) if vectors_source == "http" else []
+        batch_starts = list(range(0, total, WRITE_BATCH)) if vectors_source in ("http", "hybrid") else []
         batch_sizes = {i: min(i + WRITE_BATCH, total) - i for i in batch_starts}
 
         # 线程本地客户端：ModelEmbedder 每客户端一份，per-worker 客户端 = per-worker 推理器，
@@ -4056,7 +4615,7 @@ def build_index():
         # 没有任何 id 过滤，残留点会被正常召回并返回陈旧正文（旧文案把方向说反了）。
         # 所以这里不是报错了事，而是**按实现清理**：先删 id >= total 的残留点，再复核点数。
         written = client.count(collection_name=target_collection, exact=True).count
-        _src_label = {"http": "写入完成", "clone": "收编部署完成"}.get(vectors_source, "空集合就绪")
+        _src_label = {"http": "写入完成", "hybrid": "写入完成（部分向量复用）", "clone": "收编部署完成"}.get(vectors_source, "空集合就绪")
         log(f"  Qdrant {_src_label}: {written} 条")
         if written != total:
             residual = []
@@ -4162,9 +4721,10 @@ def build_index():
             "write_s": round(_write_wall, 3),
             "chunks": total,
             # 2026-11-10 口径：稠密向量来源与点数构成（取代旧 cache_hit/cache_miss）。
-            "vectors_source": vectors_source,       # clone | http | empty
-            "reuse_points": reuse_points,           # 收编路 = 全部点；其余路 0
-            "recompute_points": recompute_points,   # 重算路 = 全部点；其余路 0
+            "vectors_source": vectors_source,       # clone | hybrid | http | empty
+            "reuse_points": reuse_points,           # clone=全部点；hybrid=缓存命中；http=0
+            "recompute_points": recompute_points,   # clone=0；hybrid/http=实际补算
+            "vector_epoch": (vector_epoch[:12] if vector_epoch else None),  # 缓存代；排查全 miss 第一眼
             "precision": precision,                 # 服务端 --dtype 档位（fp16/fp32），空语料 None
             "http_batch": http_batch if recompute_points else None,
             "batch_size": batch_size,
@@ -4206,8 +4766,17 @@ def build_index():
             embed_identity=identity,
             migration=migration,
         )
+        # 只有走到这里（清单已落盘）才回收别的 epoch：失败半截不许把"还能回滚到旧代"
+        # 的缓存删掉。先 prune 同代旧行、再 gc 旧代；两者内部都吞异常，绝不反向影响
+        # 已经成功的索引。
+        if vector_cache is not None:
+            if vector_keys:
+                vector_cache.prune(vector_keys)
+            vector_cache.gc()
         log(f"总耗时: {time.time() - t0:.1f} 秒")
     finally:
+        if vector_cache is not None:
+            vector_cache.close()
         try:
             client.close()
         except Exception:
@@ -4338,6 +4907,1120 @@ def dedup_candidates_by_parent(candidates):
     return kept, folded
 
 
+# ═══════════════════════════════════════════════════════════════════════════
+# 图谱切面（L3，单文件版）：实体索引 → 关系图 → 社区摘要 → 第三路召回
+# ═══════════════════════════════════════════════════════════════════════════
+# 这一节回答一个问题：不新增模块、不新增服务、默认开启，图谱能不能只做"检索
+# 候选集组装"里的第三路 ranking？答案是可以，代价是这里全部代码 + hybrid_search
+# 里约 20 行 seam。设计上刻意分成三段：
+#   · 离线 _GraphBuilder：读 chunks.db + aliases + corpus，写 graph.kuzu（旁路，不碰
+#     process/index 的指纹与主流程）；
+#   · 纯函数：实体类型、span 去重、字符 bigram、社区切分 —— 无 IO，可单测；
+#   · 在线 _GraphBackend：只读 Kùzu，plan() 决定"这轮用不用"，rank() 产出
+#     point_id 排名；rank() 内部异常由熔断器记数并转成 error ranking，检索侧
+#     (_async_graph_rank) 再把它升级为 GraphUnavailableError —— Graph 必选，本轮失败。
+# 资源压制：查询期只跑 Aho-Corasick（内存）+ 有索引的 Kùzu 点查；实体数、候选数、
+# 超时、熔断全部是硬上限。图缺席时 _graph_backend() **抛错**（不是返回 None）：
+# "可选图"的历史档位已随 Graph 必选一并删除。
+# ───────────────────────────────────────────────────────────────────────────
+_GRAPH_CODE_UNITS = ("_graph_spans", "_graph_entity_type", "_graph_communities", "_graph_bigrams",
+                     "_graph_mine_clean", "_graph_code_fp", "_GraphBuilder")
+_GRAPH_SOURCE_RE = re.compile(r"^(?P<book>.+?)\s+第(?P<vol>[0-9]+)卷\s+(?P<num>\d+)\s+(?P<title>.+)$")
+_GRAPH_SENTENCE_RE = re.compile(r"[。！？!?；;\n]+")
+_GRAPH_PUNCT_RE = re.compile(r"[\s\W_]+", re.UNICODE)
+_GRAPH_GLOBAL_CUES = ("主要", "主题", "总体", "概括", "总结", "整体", "全局", "哪些方面", "共同点", "共识", "分歧", "脉络", "概述", "讲了什么", "主要内容", "大致")
+_GRAPH_CUES = ("提出", "反对", "支持", "领导", "认为", "指出", "主张", "批评", "帮助", "加入", "退出", "建立", "成立", "参加", "担任", "属于", "发生于", "导致", "影响", "比较", "区别", "合作", "对抗", "依靠")
+_GRAPH_TYPE_SUFFIXES = (
+    ("org", ("党", "团", "会", "政府", "军", "部", "委", "局", "院", "校", "社", "联盟", "国际", "组织", "协会", "委员会", "银行", "公司")),
+    ("event", ("运动", "战争", "起义", "革命", "改革", "会议", "谈判", "合作", "协定", "事变", "条约", "战役")),
+    ("concept", ("主义", "思想", "路线", "政策", "理论", "制度", "专政", "阶级", "经济", "文化", "关系", "问题", "观点", "主张")),
+    ("work", ("文集", "选集", "全集", "著作", "讲话", "报告", "决议", "宣言", "纲领")),
+)
+# 自动挖掘的三类词面。顺序是刻意的：长者优先（"朱德总司令" 不能被切成 "朱德总"+"司令"），
+# 频率门槛在 _mine_entities 里统一执法 —— 正则只负责"像不像"，频次负责"是不是真的"。
+_GRAPH_MINE_PATTERNS = (
+    # 刻意不收"同志"：语料里它大量作普通名词（"中国同志""希望同志们"），会把
+    # 前面的任意 2-3 字抓成人名；真正的"××同志"已在别名表里有人工映射。
+    ("person", re.compile(r"([\u4e00-\u9fa5]{2,3})(?:总司令|先生|将军|元帅|司令|主席|总理|部长|委员长|总书记|书记)")),
+    ("org", re.compile(r"([\u4e00-\u9fa5]{2,12}(?:共产党|国民党|共青团|工会|农会|政府|委员会|联合会|协会|红军|八路军|新四军|解放军|军|党|团))")),
+    ("event", re.compile(r"([\u4e00-\u9fa5]{2,12}(?:运动|战争|起义|革命|改革|会议|谈判|合作|协定|事变|条约|战役))")),
+)
+# 挖掘过滤：正则只回答"像不像"，这里回答"是不是一个词"。三类证据都不需要模型：
+#   · 整词黑名单：高频虚词/指代/量词，出现频率极高但没有图谱价值；
+#   · 前缀剥离：`在国民党` / `和国民党` / `我们党` 这类跨词边界捕获，剥掉介词后
+#     若剩不足 2 字或落入黑名单就丢弃（`在国民党` → `国民党` 保留）；
+#   · 首尾虚词：`我们的` / `错误的` / `一部分` / `大多数` 由尾字直接判死。
+_GRAPH_MINE_BLOCK = frozenset({
+    "我们", "你们", "他们", "她们", "它们", "咱们", "大家", "自己",
+    "这个", "那个", "这些", "那些", "哪个", "哪些", "某些", "各种", "各个",
+    "一个", "一些", "一切", "一种", "一样", "一定", "一般", "一起", "一直",
+    "因为", "所以", "但是", "然而", "而且", "并且", "虽然", "如果", "即使",
+    "中央", "地方", "第一", "第二", "第三", "最后", "其中", "其他", "其它",
+    "主义", "主义的", "问题", "关系", "方面", "时候", "同志", "先生",
+    "许多", "很多", "不少", "有些", "有的", "所有", "全部", "部分", "大部分",
+    "这样", "那样", "怎样", "如何", "为什么", "什么", "怎么", "中国", "人民团",
+    "会议", "战争", "革命", "运动", "合作", "政府", "委员会", "协会",
+    "条约", "协定", "事变", "战役", "起义", "改革", "谈判",
+})
+# 长前缀优先：`对于革命` 必须先剥 `对于` 再判，否则会剩 `于革命`。
+# 单字介词（在/对/向…）只在剩余仍 ≥3 字时才剥：否则 `和平谈判` 会被剥成
+# `平谈判`、`在野党` 会被剥成 `野党` —— 剥前缀本身也会制造噪声。
+_GRAPH_MINE_STRIP = tuple(sorted({
+    "对于", "关于", "至于", "由于", "为了", "因为", "所以", "但是", "然而", "而且",
+    "并且", "虽然", "如果", "即使", "这次", "这些", "这个", "那些", "那个",
+    "我们", "你们", "他们", "她们", "它们", "咱们", "一切", "任何", "所有",
+    "许多", "很多", "有些", "有的", "每个", "各个", "某个", "其他", "其它",
+    "大部分", "一部分", "召开", "扩大", "参加", "反对", "建立", "成立", "发展",
+    "进行", "开展", "实行", "坚持", "依靠", "加强", "发动", "组织", "团结",
+    "打倒", "清算", "是", "在", "对", "向", "从",
+    "把", "被", "为", "以", "因", "由", "于", "而", "则", "并",
+}, key=lambda s: (-len(s), s)))
+# 裸词后缀：介词剥完只剩这些词 = 跨词捕获，直接判死（`在战争`/`对于革命`）。
+# 注意只在剥前缀后的 rest 上检查，不进全局黑名单 —— `红军`/`革命` 自己是合法实体。
+_GRAPH_MINE_BARE = frozenset({
+    "战争", "革命", "运动", "会议", "谈判", "合作", "条约", "协定", "事变",
+    "战役", "起义", "改革", "政府", "党", "军", "团", "工会", "农会",
+})
+_GRAPH_MINE_ANY_BAD = frozenset("的了着过们这那哪每各某其该此些个")
+_GRAPH_MINE_ORG_ANY_BAD = frozenset("的了着过们这那哪每各某其该此些个我你他她它咱使和与及或")
+_GRAPH_MINE_PERSON_LEAD = frozenset("的有在要全委第每各某其该此本些个很最更也都还只才就便")
+# 单字介词开头且剥不掉（剩余不足 2 字）= 跨词碎片：`是党`/`在军` 一律判死。
+# 介词本身已在 strip 表里，剥得掉的走 strip 分支，走不到这里。
+_GRAPH_MINE_STRAY_LEAD = frozenset("是在对向从把被为以因由于而则并")
+# 量词开头 = 跨词碎片（`各单位代表会议` 被切成 `位代表`+`会议`）。
+_GRAPH_MINE_MEASURE_LEAD = frozenset("位个种批条份次届")
+# 截断词的右邻上下文：`民众团体`→`民众团`、`党内党外`→`党内党`，match 后紧跟
+# 这些字说明词没取完，丢弃。
+# 只对 org 生效：event 的 match 后是"会议内容"这类正常续接，不能连坐。
+# 不能收 `组`/`内`/`员`：`共产党组织`/`共产党内`/`中国共产党员` 的合法匹配
+# `共产党` 正好以这些字续接，收进来会把整批合法提及丢掉。
+_GRAPH_MINE_CUT_NEXT = frozenset("体外队委")
+# 动词/能愿动词开头 = 剥掉代词前缀后的残渣（`我们要团结`→`要团`、
+# `我们要在党内`→`要在党`、`帮助国民党`→动词+机构）。机构/事件名不会以这些字起头。
+_GRAPH_MINE_VERB_LEAD = frozenset("要需能会可应须必帮")
+_GRAPH_MINE_PERSON_TAIL = frozenset(
+    "的了着过们些个样么呢吧啊呀吗是在和与及或就都也又还只才便很最更不没无有之"
+    "所在把被从向对为以因由于而则已将正常总共第会党军团部委政府运动会议数多许全部分"
+)
+_GRAPH_MINE_EDGE_TAIL = frozenset("的了着过们这那哪每各某其该此些个")
+
+
+def _graph_mine_clean(name, kind):
+    """把正则捕获清洗成可入图的词面；不合格返回 None。
+
+    纯函数、无 IO：构建期调用，查询期不跑。清洗是幂等的（重复调用结果不变），
+    因此同一脏词面的多次出现会在 Counter 里合并成同一键。
+    """
+    name = (name or "").strip()
+    changed = True
+    while changed:
+        changed = False
+        for prefix in _GRAPH_MINE_STRIP:
+            if not name.startswith(prefix) or len(name) <= len(prefix):
+                continue
+            rest = name[len(prefix):]
+            # 多字前缀（含动词：`参加革命`→`革命`）允许剥到 1 字再由长度检查丢弃；
+            # 单字介词要求剩余 ≥2 字，避免把 `和平` 之外的正常词剥坏。
+            # 剥完只剩裸词 = 跨词捕获（`在战争`→`战争`、`对于革命`→`革命`），直接判死。
+            if len(prefix) > 1 or len(rest) >= 2:
+                if rest in _GRAPH_MINE_BARE or (len(prefix) > 1 and rest in _GRAPH_MINE_BLOCK):
+                    return None
+                name = rest
+                changed = True
+                break
+    if len(name) < 2 or len(name) > 12 or name in _GRAPH_MINE_BLOCK:
+        return None
+    if any(ch in _GRAPH_MINE_ANY_BAD for ch in name):
+        return None
+    if kind == "person":
+        if name[0] in _GRAPH_MINE_PERSON_LEAD or name[-1] in _GRAPH_MINE_PERSON_TAIL:
+            return None
+    else:
+        # 连词/使动词只对机构名判死：`和国民党` 是跨词捕获，`和平谈判` 是合法事件。
+        if kind == "org" and any(ch in _GRAPH_MINE_ORG_ANY_BAD for ch in name):
+            return None
+        if name[0] in _GRAPH_MINE_STRAY_LEAD or name[0] in _GRAPH_MINE_MEASURE_LEAD \
+                or name[0] in _GRAPH_MINE_VERB_LEAD or name[-1] in _GRAPH_MINE_EDGE_TAIL:
+            return None
+    return name
+
+
+def _graph_code_fp(hexlen=12):
+    """图谱代码指纹 = 函数源码指纹 + 全部 `_GRAPH_*` 配置常量的值。
+
+    `_source_fingerprint` 只哈希 `inspect.getsource(fn)`，看不见模块级词表的
+    **值** —— 改 `_GRAPH_MINE_BLOCK` 这类清洗集合不会换指纹，旧 graph.kuzu
+    仍被判"同代码"继续带病加载。这里把所有 `_GRAPH_*` 常量的 repr 一并哈希，
+    词表一变 build_id 与运行期校验立即失配（fail-closed）。
+    frozenset 的 repr 顺序随进程哈希随机化，必须排序后再 repr。
+    """
+    def _dump(value):
+        if isinstance(value, (frozenset, set)):
+            return type(value).__name__ + "(" + repr(sorted(value)) + ")"
+        if isinstance(value, tuple):
+            return "(" + ", ".join(_dump(item) for item in value) + ")"
+        return repr(value)
+
+    # 只收纯数据常量：`_GRAPH_BACKEND_LOCK` 等对象的 repr 含内存地址，
+    # 收进来会让指纹每次进程都变（假"不同代"，图永远被判过期）。
+    _DATA = (str, bytes, int, float, bool, type(None), tuple, list, set, frozenset, dict)
+    config = [f"{name}={_dump(value)}" for name, value in sorted(globals().items())
+              if name.startswith("_GRAPH_") and isinstance(value, _DATA)]
+    return hashlib.sha256(
+        (_source_fingerprint(_GRAPH_CODE_UNITS, hexlen=64) + "|" + "\n".join(config)).encode("utf-8")
+    ).hexdigest()[:hexlen]
+
+
+def _graph_eid(kind, name):
+    return "e_" + hashlib.sha1(f"{kind}\x00{name}".encode("utf-8")).hexdigest()[:12]
+
+
+def _graph_entity_type(name):
+    for kind, suffixes in _GRAPH_TYPE_SUFFIXES:
+        if name.endswith(suffixes):
+            return kind
+    return "term"
+
+
+def _graph_spans(text, automaton, *, max_hits=64):
+    """Aho-Corasick 命中 → 非重叠区间：长词优先，短词只有在不压长词时才保留。
+
+    这一步是实体精度的关键：别名表里"国民党"与"国民党右派"同时命中时，只留后者；
+    否则同一段文本会同时给两个实体计分，图扩展被短词灌水。
+    """
+    if not text or automaton is None:
+        return []
+    raw = []
+    for end, value in automaton.iter(text):
+        surface, eid = value
+        raw.append((end - len(surface) + 1, end, eid, surface))
+        if len(raw) >= max_hits * 4:
+            break
+    raw.sort(key=lambda x: (-(x[1] - x[0] + 1), x[0]))
+    kept, occupied = [], []
+    for start, end, eid, surface in raw:
+        if any(not (end < s or start > e) for s, e in occupied):
+            continue
+        kept.append((start, end, eid, surface))
+        occupied.append((start, end))
+        if len(kept) >= max_hits:
+            break
+    return kept
+
+
+def _graph_bigrams(text):
+    cleaned = _GRAPH_PUNCT_RE.sub("", (text or "").lower())
+    if len(cleaned) < 2:
+        return Counter()
+    return Counter(cleaned[i:i + 2] for i in range(len(cleaned) - 1))
+
+
+def _graph_cosine(a, b):
+    if not a or not b:
+        return 0.0
+    if len(a) > len(b):
+        a, b = b, a
+    dot = sum(v * b.get(k, 0) for k, v in a.items())
+    na = math.sqrt(sum(v * v for v in a.values()))
+    nb = math.sqrt(sum(v * v for v in b.values()))
+    return dot / (na * nb) if na and nb else 0.0
+
+
+def _graph_communities(adjacency, *, max_size=40, max_communities=GRAPH_BUILD_MAX_COMMUNITIES):
+    """确定性连通邻域切分：按度数选种子，沿最强边 BFS，单社区封顶 max_size。
+
+    不用 Leiden/Louvain：当前实体规模（千级）下没有收益，反而引入依赖与随机性。
+    封顶 + 多种子是有意的——稠密共现图容易长成一个巨无霸社区，巨无霸的摘要没有
+    区分度，全局检索会退化成"每次返回同一批文档"。
+    """
+    remaining = set(adjacency)
+    out = []
+    while remaining:
+        seed = max(remaining, key=lambda n: (len(adjacency[n]), n))
+        remaining.discard(seed)
+        comp, queue = [seed], [seed]
+        while queue and len(comp) < max_size:
+            node = queue.pop(0)
+            for nb, _w in sorted(adjacency.get(node, {}).items(), key=lambda kv: (-kv[1], kv[0])):
+                if nb in remaining:
+                    remaining.discard(nb)
+                    comp.append(nb)
+                    queue.append(nb)
+                    if len(comp) >= max_size:
+                        break
+        if len(comp) >= 2:
+            out.append(comp)
+    out.sort(key=lambda c: (-len(c), c[0]))
+    return out[:max_communities]
+
+
+@dataclass(frozen=True)
+class _GraphEntity:
+    eid: str
+    name: str
+    kind: str
+    surfaces: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _GraphPlan:
+    mode: str
+    query: str
+    entities: tuple[tuple[str, float], ...]
+    source: str | None = None
+
+
+@dataclass(frozen=True)
+class _GraphHit:
+    point_id: int
+    score: float
+    via: str
+
+
+@dataclass(frozen=True)
+class _GraphCommunity:
+    cid: str
+    summary: str
+    point_ids: tuple[int, ...]
+    entity_names: tuple[str, ...]
+    bigrams: Counter
+    norm: float
+
+
+@dataclass(frozen=True)
+class _GraphRanking:
+    mode: str
+    hits: tuple[_GraphHit, ...] = ()
+    entities: tuple[dict, ...] = ()
+    communities: tuple[dict, ...] = ()
+    elapsed_ms: float = 0.0
+    error: str | None = None
+
+    @property
+    def point_ids(self):
+        return [h.point_id for h in self.hits]
+
+    def to_step(self):
+        return {
+            "模式": self.mode,
+            "命中实体": list(self.entities),
+            "社区": list(self.communities),
+            "候选": [{"point_id": h.point_id, "score": round(h.score, 4), "via": h.via} for h in self.hits],
+            "耗时_ms": self.elapsed_ms,
+            "降级": self.error,
+        }
+
+
+class _GraphTimeout(Exception):
+    pass
+
+
+class _GraphBreaker:
+    """连续失败 → 冷却 → 半开。图坏了只影响图通道，不影响整轮问答。"""
+
+    __slots__ = ("_lock", "_fails", "_open_until")
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._fails = 0
+        self._open_until = 0.0
+
+    def allow(self):
+        with self._lock:
+            return time.time() >= self._open_until
+
+    def ok(self):
+        with self._lock:
+            self._fails = 0
+
+    def fail(self):
+        with self._lock:
+            self._fails += 1
+            if self._fails >= GRAPH_BREAKER_FAILS:
+                self._fails = 0
+                self._open_until = time.time() + GRAPH_BREAKER_COOLDOWN_S
+                return True
+            return False
+
+
+class _GraphBuilder:
+    """离线构建：chunks.db + aliases + corpus → graph.kuzu。
+
+    输入只读、输出旁路：不写 chunks.db、不碰 Qdrant、不改变分块/索引指纹。
+    构建产物自带 chunk_fingerprint；运行期对不上就自动退场（fail-open），因此
+    "先 index 后 graph-build" 与 "先 graph-build 后 index" 都不会带病上线。
+    """
+
+    def __init__(self, chunks, meta, *, aliases_path=ALIASES_FILE, stopwords_path=STOPWORDS_FILE,
+                 limit=None, min_pair_weight=GRAPH_BUILD_MIN_PAIR,
+                 max_communities=GRAPH_BUILD_MAX_COMMUNITIES, include_titles=True):
+        self.all_chunks = chunks
+        self.rows = list(enumerate(chunks))
+        if limit:
+            self.rows = self.rows[:int(limit)]
+        self.chunk_by_pid = dict(self.rows)
+        self.meta = meta or {}
+        self.aliases_path = aliases_path
+        self.stopwords_path = stopwords_path
+        self.min_pair_weight = int(min_pair_weight)
+        self.max_communities = int(max_communities)
+        self.include_titles = bool(include_titles)
+        self._entity_by_id: dict[str, _GraphEntity] = {}
+        self._work_by_source: dict[str, str] = {}
+        self._mentions: dict[tuple[str, int], list] = {}
+        self._entity_df = Counter()
+        self._entity_chunks: dict[str, list] = defaultdict(list)
+        self._parent_hits: dict[str, Counter] = defaultdict(Counter)
+        self._parent_text: dict[str, str] = {}
+        self._parent_anchor: dict[str, tuple] = {}
+        self._seen_parents: set[str] = set()
+
+    # ── 1. 实体词典：别名表 + 文档标题（作品实体） ──
+    def _prepare_entities(self):
+        surface_map = _read_aliases(self.aliases_path)
+        stopwords = _read_stopwords(self.stopwords_path)
+        groups: dict[str, list[str]] = defaultdict(list)
+        for surface, canonical in surface_map.items():
+            if len(surface) < 2 or surface in stopwords:
+                continue
+            groups[canonical].append(surface)
+        entities: list[_GraphEntity] = []
+        by_surface: dict[str, str] = {}
+        for canonical, surfaces in groups.items():
+            uniq = tuple(dict.fromkeys([canonical] + [s for s in surfaces if len(s) >= 2]))
+            kind = _graph_entity_type(canonical)
+            eid = _graph_eid(kind, canonical)
+            ent = _GraphEntity(eid, canonical, kind, uniq)
+            entities.append(ent)
+            for surface in uniq:
+                by_surface.setdefault(surface, eid)
+        if self.include_titles:
+            seen_sources = set()
+            for _pid, chunk in self.rows:
+                source = _source_of(chunk)
+                if not source or source in seen_sources:
+                    continue
+                seen_sources.add(source)
+                match = _GRAPH_SOURCE_RE.match(source)
+                title = (match.group("title") if match else source).strip().strip("“”\"'‘’《》〈〉 ")
+                if len(title) < 4 or title in by_surface:
+                    continue
+                eid = _graph_eid("work", title)
+                entities.append(_GraphEntity(eid, title, "work", (title,)))
+                by_surface[title] = eid
+                self._work_by_source[source] = eid
+        mined, extra_surfaces = self._mine_entities(by_surface, stopwords, entities) if GRAPH_BUILD_MINE_LIMIT else ([], {})
+        if extra_surfaces:
+            # `少奇` / `恩来` / `小平` 这类简称并入已有的完整实体（作为额外词面），
+            # 不再单独造一个"半个人名"实体：否则图里同时有 `刘少奇` 和 `少奇`，
+            # 查询只命中其中一个，1 跳扩展会把同一批文档重复计分。
+            entities = [
+                _GraphEntity(ent.eid, ent.name, ent.kind,
+                             tuple(dict.fromkeys(ent.surfaces + tuple(extra_surfaces.get(ent.eid, ())))))
+                for ent in entities
+            ]
+        entities.extend(mined)
+        self._entity_by_id = {ent.eid: ent for ent in entities}
+        log(f"🕸 实体词典: {len(entities)} 个实体（别名表 {len(surface_map)} 个词面 + "
+            f"作品 {len(self._work_by_source)} 个 + 自动挖掘 {len(mined)} 个，"
+            f"并入简称 {sum(len(v) for v in extra_surfaces.values())} 个）")
+        return entities, by_surface
+
+    def _mine_entities(self, by_surface, stopwords, entities):
+        """从语料补三类实体：称谓后的人名、机构后缀词、事件后缀词。
+
+        只用正则 + 频次，不调 NER/LLM：21k chunks 上是一次线性扫描，且词面可解释。
+        与手工别名表冲突时手工表优先（by_surface 已占位），保证查询侧既有归一不被覆盖。
+        返回 (新实体, 需要并入已有实体的额外词面)。
+        """
+        counts = {kind: Counter() for kind, _pattern in _GRAPH_MINE_PATTERNS}
+        for _pid, chunk in self.rows:
+            text = chunk.get("child_text") or ""
+            if not text:
+                continue
+            for kind, pattern in _GRAPH_MINE_PATTERNS:
+                for m in pattern.finditer(text):
+                    # 右邻上下文判"词没取完"：`民众团体` 匹配到 `民众团` 就丢；
+                    # 只对 org —— event 后接"会议内容"是正常续接，`中国共产党员`
+                    # 的合法匹配 `中国共产党` 后是"员"，也不在集合里。
+                    if (kind == "org" and m.end() < len(text)
+                            and text[m.end()] in _GRAPH_MINE_CUT_NEXT):
+                        continue
+                    name = _graph_mine_clean(m.group(1), kind)
+                    if name is None or name in stopwords or name in by_surface:
+                        continue
+                    counts[kind][name] += 1
+        by_kind: dict[str, list[_GraphEntity]] = defaultdict(list)
+        for ent in entities:
+            by_kind[ent.kind].append(ent)
+        extra: dict[str, list[str]] = defaultdict(list)
+        out = []
+        for kind, counter in counts.items():
+            # 频次优先、同频长词优先：`彭德怀` 先于 `德怀` 落库，后者才有"宿主"可并。
+            ranked = sorted(counter.items(), key=lambda kv: (-kv[1], -len(kv[0]), kv[0]))
+            for name, hits in ranked[:GRAPH_BUILD_MINE_LIMIT]:
+                if hits < GRAPH_BUILD_MINE_MIN:
+                    break
+                if name in by_surface:
+                    continue
+                host = None
+                for ent in by_kind[kind]:
+                    if len(ent.name) <= len(name):
+                        continue
+                    if ent.name.startswith(name) or ent.name.endswith(name):
+                        # 取最短的更长实体：`少奇` 应并入 `刘少奇`，而不是更长的别名串。
+                        if host is None or len(ent.name) < len(host.name):
+                            host = ent
+                if host is not None:
+                    extra[host.eid].append(name)
+                    by_surface[name] = host.eid
+                    continue
+                eid = _graph_eid(kind, name)
+                ent = _GraphEntity(eid, name, kind, (name,))
+                out.append(ent)
+                by_kind[kind].append(ent)
+                by_surface[name] = eid
+        return out, extra
+
+    @staticmethod
+    def _automaton(entities, by_surface):
+        import ahocorasick
+        automaton = ahocorasick.Automaton()
+        for ent in entities:
+            for surface in ent.surfaces:
+                automaton.add_word(surface, (surface, ent.eid))
+        automaton.make_automaton()
+        return automaton
+
+    # ── 2. 提及扫描：child_text 计实体，parent_text 供关系抽取 ──
+    def _scan(self, automaton):
+        work_ids = {ent.eid for ent in self._entity_by_id.values() if ent.kind == "work"}
+        for n, (pid, chunk) in enumerate(self.rows, 1):
+            text = chunk.get("child_text") or ""
+            source = _source_of(chunk)
+            parent = chunk.get("parent_id") or ""
+            counter: Counter = Counter()
+            first_pos: dict[str, int] = {}
+            for start, _end, eid, _surface in _graph_spans(text, automaton):
+                counter[eid] += 1
+                first_pos.setdefault(eid, start)
+            is_first = parent not in self._seen_parents
+            self._seen_parents.add(parent)
+            work_eid = self._work_by_source.get(source) if self.include_titles else None
+            if work_eid:
+                title = self._entity_by_id[work_eid].name
+                if is_first or title in text:
+                    counter[work_eid] += 1
+                    first_pos.setdefault(work_eid, text.find(title))
+            if not counter:
+                continue
+            chunk_id = chunk.get("id") or str(pid)
+            for eid, hits in counter.items():
+                key = (eid, pid)
+                row = self._mentions.get(key)
+                if row is None:
+                    self._mentions[key] = [hits, first_pos.get(eid, -1), chunk_id, source]
+                else:
+                    row[0] += hits
+                self._entity_df[eid] += 1
+                self._entity_chunks[eid].append((pid, chunk_id, source, hits))
+                if eid not in work_ids:
+                    self._parent_hits[parent][eid] += hits
+            parent_text = chunk.get("parent_text") or text
+            self._parent_text.setdefault(parent, parent_text)
+            self._parent_anchor.setdefault(parent, (pid, chunk_id, source, text[:160]))
+            if n % 2000 == 0:
+                log(f"🕸 扫描进度 {n}/{len(self.rows)}（提及 {len(self._mentions)}）")
+        log(f"🕸 提及扫描完成: {len(self._mentions)} 条 entity×chunk（{len(self._entity_df)} 个实体命中）")
+
+    # ── 3. 关系：共现边 + 线索词边（都带 evidence） ──
+    def _relations(self, automaton):
+        work_ids = {ent.eid for ent in self._entity_by_id.values() if ent.kind == "work"}
+        pair_weight: Counter = Counter()
+        pair_anchor: dict[tuple[str, str], tuple] = {}
+        for parent, counter in self._parent_hits.items():
+            top = [eid for eid, _hits in sorted(counter.items(), key=lambda kv: (-kv[1], kv[0]))
+                   if eid not in work_ids][:10]
+            anchor = self._parent_anchor.get(parent, (0, "", "", ""))
+            for i in range(len(top)):
+                for j in range(i + 1, len(top)):
+                    a, b = sorted((top[i], top[j]))
+                    pair_weight[(a, b)] += 1
+                    pair_anchor.setdefault((a, b), anchor)
+
+        cue_weight: Counter = Counter()
+        cue_anchor: dict[tuple[str, str, str], tuple] = {}
+        for parent, text in self._parent_text.items():
+            anchor = self._parent_anchor.get(parent, (0, "", "", ""))
+            emitted = 0
+            for sentence in _GRAPH_SENTENCE_RE.split(text):
+                if len(sentence) < 6:
+                    continue
+                spans = [sp for sp in _graph_spans(sentence, automaton) if sp[2] not in work_ids]
+                if len(spans) < 2:
+                    continue
+                ordered = []
+                seen = set()
+                for start, end, eid, _surface in sorted(spans, key=lambda sp: sp[0]):
+                    if eid not in seen:
+                        seen.add(eid)
+                        ordered.append((start, end, eid))
+                for cue in _GRAPH_CUES:
+                    pos = sentence.find(cue)
+                    if pos < 0:
+                        continue
+                    left = [eid for start, end, eid in ordered if end <= pos]
+                    right = [eid for start, end, eid in ordered if start >= pos + len(cue)]
+                    if not left or not right:
+                        continue
+                    key = (left[-1], right[0], cue)   # (head, tail, kind) —— 三元的顺序别再动
+                    if key[0] == key[1]:
+                        continue
+                    cue_weight[key] += 1
+                    cue_anchor.setdefault(key, (*anchor, sentence[:160]))
+                    emitted += 1
+                    if emitted >= 12:
+                        break
+                if emitted >= 12:
+                    break
+
+        relations = []
+        for (a, b), weight in pair_weight.items():
+            if weight >= self.min_pair_weight:
+                anchor = pair_anchor.get((a, b), (0, "", "", ""))
+                relations.append((a, b, "共现", int(weight), anchor[1], anchor[2], anchor[3]))
+        for (a, b, rel_kind), weight in cue_weight.items():
+            anchor = cue_anchor.get((a, b, rel_kind), (0, "", "", "", ""))
+            relations.append((a, b, rel_kind, int(weight), anchor[1], anchor[2],
+                              anchor[4] if len(anchor) > 4 else anchor[3]))
+        log(f"🕸 关系: {len(relations)} 条（共现 {sum(1 for r in relations if r[2] == '共现')} + 线索词 {sum(1 for r in relations if r[2] != '共现')}）")
+        return relations
+
+    # ── 4. 社区：邻域切分 + 抽取式摘要（不调用 LLM） ──
+    def _communities(self, relations):
+        adjacency: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+        for head, tail, _kind, weight, *_rest in relations:
+            if head == tail:
+                continue
+            adjacency[head][tail] += weight
+            adjacency[tail][head] += weight
+        comps = _graph_communities(adjacency, max_communities=self.max_communities)
+        communities = []
+        for comp in comps:
+            score: Counter = Counter()
+            for eid in comp:
+                for pid, _chunk_id, _source, hits in self._entity_chunks.get(eid, ())[:200]:
+                    score[pid] += hits
+            ranked = [pid for pid, _s in sorted(score.items(), key=lambda kv: (-kv[1], kv[0]))]
+            reps, seen_sources = [], set()
+            for pid in ranked:
+                chunk = self.chunk_by_pid.get(pid)
+                if chunk is None:
+                    continue
+                source = _source_of(chunk)
+                if source in seen_sources:
+                    continue
+                seen_sources.add(source)
+                reps.append(pid)
+                if len(reps) >= 8:
+                    break
+            if not reps:
+                continue
+            names = [self._entity_by_id[eid].name for eid in sorted(comp, key=lambda e: (-len(adjacency[e]), e))[:6]]
+            sources = []
+            for pid in reps:
+                source = _source_of(self.chunk_by_pid[pid])
+                if source and source not in sources:
+                    sources.append(source)
+            snippet = (self.chunk_by_pid[reps[0]].get("child_text") or "").strip().replace("\n", " ")[:80]
+            summary = "；".join(names) + "。" + ("相关文献：" + "、".join(sources[:3]) + "。" if sources else "") + snippet
+            cid = "c_" + hashlib.sha1(",".join(sorted(comp)).encode("utf-8")).hexdigest()[:10]
+            communities.append({"id": cid, "size": len(comp), "summary": summary,
+                                "entity_ids": comp, "point_ids": reps})
+        log(f"🕸 社区: {len(communities)} 个（最大 {max((c['size'] for c in communities), default=0)} 个实体）")
+        return communities
+
+    def build_parts(self):
+        """只算不落盘：实体/关系/社区。SQLite 与 Kùzu 写入共用同一份产物。"""
+        entities, by_surface = self._prepare_entities()
+        automaton = self._automaton(entities, by_surface)
+        self._scan(automaton)
+        relations = self._relations(automaton)
+        communities = self._communities(relations)
+        return entities, relations, communities
+
+    def _manifest(self, entities, relations, communities):
+        chunk_fp = self.meta.get("fingerprint") or ""
+        try:
+            with open(self.aliases_path, "rb") as fh:
+                aliases_fp = hashlib.sha256(fh.read()).hexdigest()[:16]
+        except OSError:
+            aliases_fp = "<unavailable>"
+        code_fp = _graph_code_fp()
+        build_id = hashlib.sha256(
+            f"{chunk_fp}|{aliases_fp}|{code_fp}|{GRAPH_DB_VERSION}|{self.min_pair_weight}|"
+            f"{self.max_communities}|{self.include_titles}|{len(self.rows)}|"
+            f"{GRAPH_BUILD_MINE_MIN}|{GRAPH_BUILD_MINE_LIMIT}".encode("utf-8")
+        ).hexdigest()[:16]
+        stats = {
+            "entities": len(entities),
+            "mentions": len(self._mentions),
+            "relations": len(relations),
+            "communities": len(communities),
+            "chunks": len(self.rows),
+        }
+        return {
+            "graph_manifest_version": GRAPH_DB_VERSION,
+            "build_id": build_id,
+            "built_at": datetime.datetime.now().isoformat(timespec="seconds"),
+            "chunk_fingerprint": chunk_fp,
+            "aliases_fingerprint": aliases_fp,
+            "code_fingerprint": code_fp,
+            "storage": "kuzu",
+            "params": {"min_pair_weight": self.min_pair_weight,
+                       "max_communities": self.max_communities,
+                       "include_titles": self.include_titles},
+            **stats,
+        }
+
+    def build_kuzu(self):
+        """写 Kùzu 单文件图库：外部嵌入式组件，无 HTTP 服务、无 SQLite 查询层。"""
+        import csv
+        import tempfile
+
+        kuzu = _kuzu()
+        started = time.perf_counter()
+        entities, relations, communities = self.build_parts()
+        meta = self._manifest(entities, relations, communities)
+        tmp = GRAPH_DB + f".tmp-{os.getpid()}"
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        db = kuzu.Database(tmp)
+        conn = kuzu.Connection(db)
+        try:
+            for ddl in (
+                "CREATE NODE TABLE Entity(id STRING, name STRING, kind STRING, surfaces STRING, df INT64, degree INT64, PRIMARY KEY(id))",
+                "CREATE NODE TABLE Chunk(id INT64, source STRING, PRIMARY KEY(id))",
+                "CREATE NODE TABLE Community(id STRING, summary STRING, size INT64, entity_ids STRING, point_ids STRING, PRIMARY KEY(id))",
+                "CREATE NODE TABLE Meta(key STRING, value STRING, PRIMARY KEY(key))",
+                "CREATE REL TABLE MENTIONS(FROM Entity TO Chunk, hits INT64, first_pos INT64)",
+                "CREATE REL TABLE RELATES(FROM Entity TO Entity, kind STRING, weight INT64, source STRING, evidence STRING)",
+                "CREATE REL TABLE IN_COMMUNITY(FROM Community TO Entity)",
+            ):
+                conn.execute(ddl)
+            work = tempfile.mkdtemp(prefix="rag_kuzu_")
+
+            def _csv(name, header, rows):
+                path = os.path.join(work, name)
+                with open(path, "w", newline="", encoding="utf-8") as fh:
+                    writer = csv.writer(fh)
+                    writer.writerow(header)
+                    writer.writerows(rows)
+                return path
+
+            def _clean(value):
+                return str(value or "").replace("\n", " ").replace("\r", " ")
+
+            degree = Counter()
+            for rel in relations:
+                degree[rel[0]] += 1
+                degree[rel[1]] += 1
+            ent_csv = _csv("entities.csv",
+                           ["id", "name", "kind", "surfaces", "df", "degree"],
+                           [[e.eid, e.name, e.kind, json.dumps(list(e.surfaces), ensure_ascii=False),
+                             int(self._entity_df.get(e.eid, 0)), int(degree.get(e.eid, 0))] for e in entities])
+            chunk_src = {}
+            for (eid, pid), row in self._mentions.items():
+                chunk_src.setdefault(pid, row[3] if len(row) > 3 else "")
+            chunk_csv = _csv("chunks.csv", ["id", "source"],
+                             [[int(pid), _clean(src)] for pid, src in chunk_src.items()])
+            mention_csv = _csv("mentions.csv", ["from", "to", "hits", "first_pos"],
+                               [[eid, int(pid), int(row[0]), int(row[1])]
+                                for (eid, pid), row in self._mentions.items()])
+            rel_csv = _csv("relations.csv",
+                           ["from", "to", "kind", "weight", "source", "evidence"],
+                           [[rel[0], rel[1], rel[2], int(rel[3]),
+                             _clean(rel[4] if len(rel) > 4 else ""),
+                             _clean(rel[6] if len(rel) > 6 else (rel[5] if len(rel) > 5 else ""))]
+                            for rel in relations])
+            comm_rows, inc_rows = [], []
+            for community in communities:
+                comm_rows.append([community["id"], _clean(community["summary"]), int(community["size"]),
+                                  json.dumps(community["entity_ids"], ensure_ascii=False),
+                                  json.dumps(community["point_ids"], ensure_ascii=False)])
+                for eid in community["entity_ids"]:
+                    inc_rows.append([community["id"], eid])
+            comm_csv = _csv("communities.csv", ["id", "summary", "size", "entity_ids", "point_ids"], comm_rows)
+            inc_csv = _csv("in_community.csv", ["from", "to"], inc_rows)
+            meta_csv = _csv("meta.csv", ["key", "value"],
+                            [[k, json.dumps(v, ensure_ascii=False) if not isinstance(v, str) else v]
+                             for k, v in meta.items()])
+            for table, path in (("Entity", ent_csv), ("Chunk", chunk_csv), ("Community", comm_csv),
+                                ("Meta", meta_csv), ("MENTIONS", mention_csv),
+                                ("RELATES", rel_csv), ("IN_COMMUNITY", inc_csv)):
+                conn.execute(f"COPY {table} FROM '{path}' (HEADER=true, PARALLEL=false)")
+        finally:
+            with contextlib.suppress(Exception):
+                conn.close()
+            with contextlib.suppress(Exception):
+                db.close()
+        os.replace(tmp, GRAPH_DB)
+        with contextlib.suppress(OSError):
+            os.remove(work)
+        _write_json_atomic(GRAPH_MANIFEST_JSON, meta, indent=2)
+        elapsed = time.perf_counter() - started
+        log(
+            f"🕸 Kùzu 图库完成: {meta['entities']} 实体 / {meta['mentions']} 提及 / "
+            f"{meta['relations']} 关系 / {meta['communities']} 社区，"
+            f"耗时 {elapsed:.1f}s，产物 {GRAPH_DB}（build {meta['build_id']}）"
+        )
+        return meta
+
+
+class _KuzuGraphBackend:
+    """Kùzu 嵌入式图库：只读连接 + 与旧 SQLite 后端同形的 plan/rank。
+
+    没有 HTTP 服务、没有自写图服务进程；Kùzu 是外部组件，随应用进程打开单文件。
+    Streamlit 多会话线程共用一把 RLock（查询毫秒级）；图构建后需重启应用重新打开。
+    """
+
+    def __init__(self, path, meta, entities, automaton, db, conn):
+        self.path = path
+        self._meta = meta
+        self._entities = entities
+        self._ac = automaton
+        self._db = db
+        self._conn = conn
+        self._lock = threading.RLock()
+        self._breaker = _GraphBreaker()
+        self._communities = None
+        self.epoch = str(meta.get("build_id") or "")
+        self._n_chunks = int(meta.get("chunks") or 0)
+
+    @classmethod
+    def open(cls, path=None):
+        path = path or GRAPH_DB
+        if not os.path.exists(path):
+            return None
+        try:
+            with open(GRAPH_MANIFEST_JSON, encoding="utf-8") as fh:
+                meta = json.load(fh)
+        except (OSError, ValueError):
+            meta = {}
+        db = conn = None
+        try:
+            kuzu = _kuzu()
+            # 只读打开：允许多个 CLI/评估进程与应用并发读；graph-build 写临时文件后原子替换。
+            db = kuzu.Database(path, read_only=True)
+            conn = kuzu.Connection(db)
+            rows = []
+            res = conn.execute("MATCH (m:Meta) RETURN m.key, m.value")
+            while res.has_next():
+                rows.append(res.get_next())
+            db_meta = {str(k): str(v) for k, v in rows}
+            if not meta:
+                meta = db_meta
+            version = int(meta.get("graph_manifest_version") or db_meta.get("graph_manifest_version") or 0)
+            if version != GRAPH_DB_VERSION:
+                log(f"❌ Graph Kùzu 版本 {version} ≠ {GRAPH_DB_VERSION}；重跑 graph-build")
+                return None
+            if int(db_meta.get("graph_manifest_version") or 0) != version:
+                log("❌ Graph Kùzu Meta 版本与 manifest 不一致；重跑 graph-build")
+                return None
+            for key in ("build_id", "chunk_fingerprint", "code_fingerprint", "aliases_fingerprint"):
+                mv, dv = meta.get(key), db_meta.get(key)
+                if mv is not None and dv is not None and str(mv) != str(dv):
+                    log(f"❌ Graph Kùzu Meta {key} 与 manifest 不一致；重跑 graph-build")
+                    return None
+            current = chunks_meta_db_read() if os.path.exists(CHUNKS_DB) else None
+            current_fp = (current or {}).get("fingerprint")
+            if not current_fp:
+                log("❌ 缺少分块指纹，Graph 必选，拒绝加载")
+                return None
+            if str(meta.get("chunk_fingerprint") or "") != str(current_fp):
+                log("❌ Graph 与当前分块不同代；重跑 graph-build")
+                return None
+            current_code = _graph_code_fp()
+            if str(meta.get("code_fingerprint") or "") != current_code:
+                log("❌ Graph 代码指纹不符；重跑 graph-build")
+                return None
+            try:
+                with open(ALIASES_FILE, "rb") as fh:
+                    current_aliases = hashlib.sha256(fh.read()).hexdigest()[:16]
+            except OSError:
+                current_aliases = "<unavailable>"
+            if str(meta.get("aliases_fingerprint") or "") != current_aliases:
+                log("❌ Graph 别名指纹不符；重跑 graph-build")
+                return None
+            entities = {}
+            res = conn.execute("MATCH (e:Entity) RETURN e.id, e.name, e.kind, e.surfaces, e.df, e.degree")
+            while res.has_next():
+                row = res.get_next()
+                entities[str(row[0])] = {
+                    "name": str(row[1]), "kind": str(row[2]),
+                    "surfaces": tuple(json.loads(row[3] or "[]")),
+                    "df": int(row[4] or 0), "degree": int(row[5] or 0),
+                }
+            import ahocorasick
+            automaton = ahocorasick.Automaton()
+            for eid, info in entities.items():
+                for surface in info["surfaces"]:
+                    if surface:
+                        automaton.add_word(surface, (surface, eid))
+            automaton.make_automaton()
+            backend = cls(path, meta, entities, automaton, db, conn)
+            log(f"🕸 Kùzu 图已加载: {len(entities)} 实体 / {int(meta.get('relations') or 0)} 关系 / "
+                f"{int(meta.get('communities') or 0)} 社区（build {backend.epoch[:8]}）")
+            return backend
+        except Exception as exc:
+            with contextlib.suppress(Exception):
+                if conn is not None:
+                    conn.close()
+            with contextlib.suppress(Exception):
+                if db is not None:
+                    db.close()
+            log(f"❌ Kùzu 图加载失败（{type(exc).__name__}: {exc}）")
+            return None
+
+    def close(self):
+        with self._lock:
+            with contextlib.suppress(Exception):
+                if self._conn is not None:
+                    self._conn.close()
+            with contextlib.suppress(Exception):
+                if self._db is not None:
+                    self._db.close()
+            self._conn = None
+            self._db = None
+
+    def stats_line(self):
+        return (f"kuzu:{os.path.basename(self.path)} · {len(self._entities)} 实体 / "
+                f"{int(self._meta.get('relations') or 0)} 关系 / "
+                f"{int(self._meta.get('communities') or 0)} 社区 · {self.epoch[:8]}")
+
+    def _rows(self, sql, params=None):
+        res = self._conn.execute(sql, params or {})
+        out = []
+        while res.has_next():
+            out.append(res.get_next())
+        return out
+
+    def plan(self, query, source=None):
+        if not query or not query.strip():
+            return None
+        if not self._breaker.allow():
+            return None
+        entities = self._match_entities(query)
+        global_query = any(cue in query for cue in _GRAPH_GLOBAL_CUES)
+        if not entities and not global_query:
+            return None
+        mode = "hybrid" if entities and global_query else ("global" if global_query else "local")
+        return _GraphPlan(mode, query, tuple(entities), source)
+
+    def _match_entities(self, query):
+        out, seen = [], set()
+        for _start, _end, eid, surface in _graph_spans(query, self._ac):
+            if eid in seen:
+                continue
+            seen.add(eid)
+            out.append((eid, min(2.0, 1.0 + 0.12 * len(surface))))
+            if len(out) >= GRAPH_MAX_ENTITIES:
+                break
+        return out
+
+    def _idf(self, eid):
+        info = self._entities.get(eid)
+        if not info:
+            return 0.0
+        n = max(1, self._n_chunks)
+        df = max(1, info["df"])
+        value = math.log(1.0 + n / df)
+        if df / n > GRAPH_MAX_DF_RATIO:
+            value *= 0.2
+        return max(0.15, min(3.0, value))
+
+    def _deadline(self, deadline):
+        if time.perf_counter() > deadline:
+            raise _GraphTimeout(f"Graph 通道超时（>{GRAPH_TIMEOUT_MS}ms）")
+
+    def _rank_local(self, plan, deadline):
+        scores: dict[int, float] = defaultdict(float)
+        via: dict[int, str] = {}
+        used = []
+        for eid, query_weight in plan.entities:
+            self._deadline(deadline)
+            info = self._entities.get(eid)
+            if not info:
+                continue
+            used.append({"id": eid, "name": info["name"], "type": info["kind"], "df": info["df"]})
+            idf = self._idf(eid)
+            sql = ("MATCH (e:Entity {id:$eid})-[m:MENTIONS]->(c:Chunk) "
+                   + ("WHERE c.source=$source " if plan.source else "")
+                   + "RETURN c.id, m.hits ORDER BY m.hits DESC LIMIT 40")
+            params = {"eid": eid}
+            if plan.source:
+                params["source"] = plan.source
+            for point_id, hits in self._rows(sql, params):
+                scores[int(point_id)] += query_weight * idf * (1.0 + 0.25 * min(int(hits), 4))
+                via.setdefault(int(point_id), f"entity:{info['name']}")
+            neighbors = self._rows(
+                "MATCH (e:Entity {id:$eid})-[r:RELATES]-(n:Entity) "
+                "RETURN n.id, max(r.weight) AS w ORDER BY w DESC LIMIT 8",
+                {"eid": eid},
+            )
+            for nb, weight in neighbors:
+                self._deadline(deadline)
+                neighbor = self._entities.get(str(nb))
+                if not neighbor:
+                    continue
+                neighbor_idf = self._idf(str(nb))
+                sql2 = ("MATCH (n:Entity {id:$nb})-[m:MENTIONS]->(c:Chunk) "
+                        + ("WHERE c.source=$source " if plan.source else "")
+                        + "RETURN c.id, m.hits ORDER BY m.hits DESC LIMIT 12")
+                params2 = {"nb": str(nb)}
+                if plan.source:
+                    params2["source"] = plan.source
+                for point_id, hits in self._rows(sql2, params2):
+                    scores[int(point_id)] += 0.35 * query_weight * neighbor_idf * min(1.5, float(weight) / 3.0)
+                    via.setdefault(int(point_id), f"hop:{info['name']}->{neighbor['name']}")
+        ranked = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))[:GRAPH_TOP_K]
+        return [_GraphHit(pid, score, via.get(pid, "graph")) for pid, score in ranked], used
+
+    def _ensure_communities(self):
+        if self._communities is not None:
+            return self._communities
+        with self._lock:
+            if self._communities is not None:
+                return self._communities
+            out = []
+            for cid, summary, entity_ids, point_ids in self._rows(
+                    "MATCH (c:Community) RETURN c.id, c.summary, c.entity_ids, c.point_ids ORDER BY c.size DESC"):
+                ids = json.loads(entity_ids or "[]")
+                names = tuple(self._entities[eid]["name"] for eid in ids if eid in self._entities)
+                bigrams = _graph_bigrams(summary)
+                norm = math.sqrt(sum(v * v for v in bigrams.values())) if bigrams else 0.0
+                out.append(_GraphCommunity(str(cid), str(summary), tuple(json.loads(point_ids or "[]")), names, bigrams, norm))
+            self._communities = tuple(out)
+            return self._communities
+
+    def _rank_global(self, plan, deadline):
+        communities = self._ensure_communities()
+        query_bigrams = _graph_bigrams(plan.query)
+        query_norm = math.sqrt(sum(v * v for v in query_bigrams.values())) if query_bigrams else 0.0
+        if not query_bigrams or not query_norm:
+            return [], []
+        scored = []
+        for community in communities:
+            self._deadline(deadline)
+            dot = sum(v * community.bigrams.get(k, 0) for k, v in query_bigrams.items())
+            cosine = dot / (query_norm * community.norm) if community.norm else 0.0
+            overlap = sum(1 for name in community.entity_names if name and name in plan.query)
+            score = cosine + 0.08 * overlap
+            if score > 0.02:
+                scored.append((score, community))
+        scored.sort(key=lambda kv: (-kv[0], kv[1].cid))
+        top = scored[:3]
+        hits = []
+        pools = [list(community.point_ids) for _score, community in top]
+        # 轮转取点：top 社区轮流各取一条，凑满 GRAPH_TOP_K 即停。
+        # **progressed 是必须的终止条件（2026-11-22 实测修复）**：pools 是"列表的列表"，
+        # 每轮只是把内层 list 取空，pools 本身永远非空 —— 一旦 top-3 社区的点位加起来
+        # 不足 GRAPH_TOP_K（小社区/长尾查询很常见），旧写法 while 条件恒真、for 里全部
+        # continue，于是进程 100% CPU 死转、永不检查 deadline、整轮检索被它拖死
+        # （实测：一次"这个知识库讲的是什么"卡死 3 分钟以上，页面零输出；faulthandler
+        #  栈落在本行）。取空即返回已凑到的条数，排序语义与旧实现逐条一致。
+        progressed = True
+        while pools and progressed and len(hits) < GRAPH_TOP_K:
+            progressed = False
+            for (score, community), pool in zip(top, pools):
+                if not pool:
+                    continue
+                hits.append(_GraphHit(pool.pop(0), score, f"community:{community.cid}"))
+                progressed = True
+                if len(hits) >= GRAPH_TOP_K:
+                    break
+        used = [{"id": c.cid, "summary": c.summary[:120], "score": round(s, 3)} for s, c in top]
+        return hits, used
+
+    @staticmethod
+    def _merge(local_hits, global_hits):
+        merged, seen = [], set()
+        for hit in local_hits:
+            if hit.point_id not in seen:
+                seen.add(hit.point_id)
+                merged.append(hit)
+        for hit in global_hits:
+            if hit.point_id not in seen:
+                seen.add(hit.point_id)
+                merged.append(_GraphHit(hit.point_id, hit.score * 0.8, hit.via))
+        return merged[:GRAPH_TOP_K]
+
+    def rank(self, plan):
+        started = time.perf_counter()
+        deadline = started + GRAPH_TIMEOUT_MS / 1000.0
+        try:
+            with self._lock:
+                local_hits, used_entities = ([], []) if plan.mode == "global" else self._rank_local(plan, deadline)
+                global_hits, used_communities = ([], []) if plan.mode == "local" else self._rank_global(plan, deadline)
+            hits = self._merge(local_hits, global_hits)
+            self._breaker.ok()
+            return _GraphRanking(plan.mode, tuple(hits), tuple(used_entities), tuple(used_communities),
+                                 round((time.perf_counter() - started) * 1000, 2))
+        except _GraphTimeout as exc:
+            return _GraphRanking(plan.mode, error=str(exc),
+                                 elapsed_ms=round((time.perf_counter() - started) * 1000, 2))
+        except Exception as exc:
+            tripped = self._breaker.fail()
+            message = f"{type(exc).__name__}: {exc}"
+            if tripped:
+                message += f"（熔断 {GRAPH_BREAKER_COOLDOWN_S}s）"
+            log(f"⚠️  Kùzu 图通道失败: {message}")
+            return _GraphRanking(plan.mode, error=message,
+                                 elapsed_ms=round((time.perf_counter() - started) * 1000, 2))
+
+
+# ── Graph 错误类型（Kùzu 嵌入式；无 HTTP 客户端/服务）──────────────────────────
+class GraphUnavailableError(RuntimeError):
+    """Graph 图库不可用/图过期/查询失败——strict 模式下必须让本轮失败。"""
+
+
+_GRAPH_BACKEND: _KuzuGraphBackend | None = None
+_GRAPH_BACKEND_LOCK = threading.Lock()
+
+
+def _graph_backend():
+    """进程级 Kùzu 图后端单例；缺失/异代直接抛 GraphUnavailableError。
+
+    Graph 是**必选**第三路（2026-11-22 定稿）：没有"可选图 / 返回 None"的档位——旧签名
+    的 require 形参从未被读过（vulture 100% 置信），而 4 个调用点写着 require=True、
+    上方注释又说"缺席返回 None"，三种说法互相矛盾。删掉形参，语义只剩一条：
+    拿不到图就是本轮失败。
+    """
+    global _GRAPH_BACKEND
+    if _GRAPH_BACKEND is not None:
+        return _GRAPH_BACKEND
+    with _GRAPH_BACKEND_LOCK:
+        if _GRAPH_BACKEND is not None:
+            return _GRAPH_BACKEND
+        backend = _KuzuGraphBackend.open()
+        if backend is None:
+            raise GraphUnavailableError(
+                f"Graph Kùzu 图库不可用（{GRAPH_DB}）：先运行 python chatbot.py graph-build"
+            )
+        _GRAPH_BACKEND = backend
+        log(f"🕸 Kùzu 图后端已连接: {backend.stats_line()}")
+        return backend
+
+
+def _graph_reset():
+    """测试/重建用：丢掉客户端；下次 _graph_backend() 重新握手。"""
+    global _GRAPH_BACKEND
+    with _GRAPH_BACKEND_LOCK:
+        if _GRAPH_BACKEND is not None:
+            _GRAPH_BACKEND.close()
+        _GRAPH_BACKEND = None
+
+
 def confidence_signal(scores, sources=None):
     """检索分数概览：只统计、不判定（不产生拒答）。"""
     vals = [float(s) for s in scores]
@@ -4370,7 +6053,7 @@ def resolve_collection_name(client, *, strict=False):
     state = _state_ref()
     # 正缓存：别名解析成功后记住结果（缓存的是别名字符串本身，Qdrant 查询时再路由到
     # 当前集合 —— reindex 切别名自动跟随，无旧集合坑）。只缓存成功，失败每次重试，
-    # 且把"本次处于降级"记到 state：调用方（_qdrant_gate/cmd_stages）据它对外告警，
+    # 且把"本次处于降级"记到 state：调用方（cmd_stages/probe）据它对外告警，
     # 避免"看起来正常、实际在直读旧集合"的静默状态。
     if state.alias_resolved.get("name"):
         return state.alias_resolved["name"]
@@ -4948,6 +6631,7 @@ def plan_generation(results, history, query, num_ctx, use_context=True):
 
 
 STEP_SPARSE_TERMS = "稀疏查询文本 (服务端分词)"
+STEP_GRAPH = "图谱通道"
 STEP_RECALL = "单通道召回"
 STEP_RRF = "RRF 融合"
 STEP_CANDIDATES = "候选落地分块表"
@@ -5141,6 +6825,236 @@ class _EvalNoRerankBackend:
         return [(i, -float(i)) for i in range(len(texts))][:top_k], None
 
 
+# ── 异步三通道（L3/L4）：asyncio + AsyncQdrantClient + httpx ──────────────────
+# 为什么不是线程：Python 线程对 CPU 不加速（GIL）；查询路径的并行全是 I/O
+# （infinity 嵌入/重排、Qdrant、Kùzu 图库）与原生 BM25，asyncio 足够且没有锁。
+# 三路在同一事件循环里并发：dense(embed→Qdrant) / sparse(encode→Qdrant) / graph(HTTP)。
+@dataclass(frozen=True)
+class _AsyncFetch:
+    name: str
+    points: tuple
+    ms: float
+
+
+async def _async_model_http_json(http, url, payload):
+    t0 = time.perf_counter()
+    r = await http.post(url, json=payload)
+    if r.status_code != 200:
+        raise RuntimeError(f"模型服务 {url} 返回 HTTP {r.status_code}: {r.text[:200]}")
+    try:
+        data = r.json()
+    except ValueError:
+        raise RuntimeError(f"模型服务 {url} 响应不是合法 JSON: {r.text[:200]}") from None
+    if not isinstance(data, dict) or data.get("error"):
+        raise RuntimeError(f"模型服务 {url} 响应异常: {str(data)[:200]}")
+    log(f"  模型服务 {url} {round(time.perf_counter() - t0, 3)}s")
+    return data
+
+
+async def _async_embed_query(http, query):
+    off = EMBED_URL + "/embeddings"
+    data = await _async_model_http_json(http, off, {
+        "input": [BGE_QUERY_INSTRUCTION + query], "model": EMBED_MODEL_NAME,
+    })
+    served = data.get("model")
+    if served != EMBED_MODEL_NAME:
+        raise RuntimeError(f"模型服务 {off} 自报 model={served!r} ≠ 配置 {EMBED_MODEL_NAME!r}")
+    rows = data.get("data")
+    if not isinstance(rows, list) or len(rows) != 1:
+        raise RuntimeError(f"模型服务 {off} 返回条数 ≠ 1")
+    vec = rows[0].get("embedding") if isinstance(rows[0], dict) else None
+    if not isinstance(vec, list):
+        raise RuntimeError(f"模型服务 {off} 返回向量字段缺失")
+    dim = _expected_embed_dim()
+    if dim and len(vec) != dim:
+        raise RuntimeError(f"模型服务 {off} 返回维度 {len(vec)} ≠ {dim}")
+    return vec
+
+
+async def _async_rerank(http, query, documents, top_k):
+    if not documents:
+        return [], None
+    data = await _async_model_http_json(http, RERANK_URL + "/rerank", {
+        "model": RERANK_MODEL_NAME, "query": query,
+        "documents": documents, "top_n": len(documents),
+    })
+    rows = data.get("results")
+    if not isinstance(rows, list) or len(rows) != len(documents):
+        got = len(rows) if isinstance(rows, list) else "非列表"
+        raise RuntimeError(f"重排服务 {RERANK_URL}/rerank 返回 {got} 条 ≠ 候选 {len(documents)} 条")
+    scores = [None] * len(documents)
+    for row in rows:
+        if not isinstance(row, dict):
+            raise RuntimeError(f"重排服务返回非对象条目: {row!r}")
+        idx = row.get("index")
+        score = row.get("relevance_score", row.get("score"))
+        if not isinstance(idx, int) or not (0 <= idx < len(documents)) or score is None:
+            raise RuntimeError(f"重排服务条目缺 index/score: {row!r}")
+        if scores[idx] is not None:
+            raise RuntimeError(f"重排服务重复返回下标 {idx}")
+        scores[idx] = float(score)
+    if any(s is None for s in scores):
+        raise RuntimeError("重排服务缺少候选分数（必须对全体候选统一打分）")
+    return sorted(((i, s) for i, s in enumerate(scores)), key=lambda p: (-p[1], p[0]))[:top_k], None
+
+
+async def _async_graph_rank(http, query, source, backend):
+    """Graph 是 Kùzu 嵌入式库：这里不发起 HTTP；调用同步驱动（查询毫秒级）。
+
+    backend 由调用方（engine._graph）传入，**不再在函数内取全局单例**：
+    否则 `RAGEngine(graph=False)` 只关掉了缓存键里的 epoch，检索仍会偷偷跑图，
+    `evaluate --no-graph` 就成了假消融（两臂同一套检索）。
+    """
+    plan = backend.plan(query, source=source)
+    if plan is None:
+        plan = _GraphPlan("global", query, (), source)
+    ranking = backend.rank(plan)
+    if ranking.error:
+        raise GraphUnavailableError(ranking.error)
+    return ranking
+
+
+def _payload_selector(fields):
+    from qdrant_client import models
+    return models.PayloadSelectorInclude(include=list(fields))
+
+
+def _recall_fields():
+    return RECALL_PAYLOAD_FIELDS if RERANK_ON != "parent" else RECALL_PAYLOAD_FIELDS + ("parent_text",)
+
+
+async def _async_dense(http, qc, query, collection, qfilter, limit, dense_query=None):
+    t0 = time.perf_counter()
+    if dense_query is None:
+        dense_query = await _async_embed_query(http, query)
+    res = await qc.query_points(
+        collection_name=collection, query=dense_query, using=DENSE_VECTOR_NAME,
+        limit=limit, with_payload=_payload_selector(_recall_fields()), query_filter=qfilter,
+    )
+    return _AsyncFetch("dense", tuple(res.points), (time.perf_counter() - t0) * 1000.0)
+
+
+async def _async_sparse(qc, query, collection, qfilter, limit):
+    t0 = time.perf_counter()
+    sparse_query = sparse_encode(query)
+    res = await qc.query_points(
+        collection_name=collection, query=sparse_query, using=SPARSE_VECTOR_NAME,
+        limit=limit, with_payload=_payload_selector(_recall_fields()), query_filter=qfilter,
+    )
+    return _AsyncFetch("sparse", tuple(res.points), (time.perf_counter() - t0) * 1000.0)
+
+
+async def _async_retrieve(engine, query, collection, qfilter, top_k, source, dense_query=None):
+    """三路并发 + N 路 RRF + 去重 + 重排 + top_k parent_text；严格失败，无降级。"""
+    from qdrant_client import AsyncQdrantClient
+
+    started = time.perf_counter()
+    timings = {}
+    import httpx
+    from contextlib import AsyncExitStack
+    async with AsyncExitStack() as stack:
+        http = await stack.enter_async_context(httpx.AsyncClient(timeout=MODEL_HTTP_TIMEOUT))
+        qc = AsyncQdrantClient(
+            host=QDRANT_HOST, port=QDRANT_PORT, api_key=QDRANT_API_KEY,
+            timeout=QDRANT_TIMEOUT, prefer_grpc=QDRANT_PREFER_GRPC,
+        )
+        stack.push_async_callback(qc.close)
+        _t0 = time.perf_counter()
+        _sparse_ok = bool(RRF_SPARSE_WEIGHT) and bool(sparse_terms_of(query))
+        tasks = []
+        if RRF_DENSE_WEIGHT:
+            tasks.append(_async_dense(http, qc, query, collection, qfilter, RECALL_LIMIT, dense_query))
+        else:
+            tasks.append(asyncio.sleep(0, result=_AsyncFetch("dense", (), 0.0)))
+        if _sparse_ok:
+            tasks.append(_async_sparse(qc, query, collection, qfilter, RECALL_LIMIT))
+        else:
+            tasks.append(asyncio.sleep(0, result=_AsyncFetch("sparse", (), 0.0)))
+        async def _graph_task(_backend):
+            _g = time.perf_counter()
+            _r = await _async_graph_rank(http, query, source, _backend)
+            return _r, (time.perf_counter() - _g) * 1000.0
+
+        # engine._graph is None = 本轮显式关闭图谱（`evaluate --no-graph` 消融臂）。
+        # 此时既不加载图库、也不发图查询，保证 A/B 两臂真正不同。
+        _graph_backend_now = engine._graph_or_none()
+        if _graph_backend_now is None:
+            tasks.append(asyncio.sleep(0, result=(_GraphRanking("off"), 0.0)))
+        else:
+            tasks.append(_graph_task(_graph_backend_now))
+        dense_fetch, sparse_fetch, (graph_rank, graph_ms) = await asyncio.gather(*tasks)
+        timings["recall"] = (time.perf_counter() - _t0)
+        timings["dense"] = dense_fetch.ms
+        timings["sparse"] = sparse_fetch.ms
+        timings["graph"] = graph_ms
+        rankings = []
+        for fetch, weight in ((dense_fetch, RRF_DENSE_WEIGHT), (sparse_fetch, RRF_SPARSE_WEIGHT)):
+            if fetch.points and weight:
+                rankings.append((fetch.name, [p.id for p in fetch.points], weight))
+        if graph_rank.hits and GRAPH_WEIGHT:
+            rankings.append(("graph", graph_rank.point_ids, GRAPH_WEIGHT))
+        n_channels = max(1, len(rankings))
+        _t_fuse = time.perf_counter()
+        fused = weighted_rrf(rankings, k=RRF_K, limit=RECALL_LIMIT * n_channels)
+        chunks = {}
+        for hit in (dense_fetch.points + sparse_fetch.points):
+            chunks[hit.id] = chunk_from_payload(hit.payload, hit.id)
+        graph_only = [pid for pid in graph_rank.point_ids if pid not in chunks]
+        if graph_only:
+            recs = await qc.retrieve(collection_name=collection, ids=graph_only,
+                                     with_payload=_payload_selector(RECALL_PAYLOAD_FIELDS), with_vectors=False)
+            for hit in recs:
+                chunks[hit.id] = chunk_from_payload(hit.payload, hit.id)
+        candidates = []
+        candidate_fused_rank = {}
+        for rank, (point_id, _score, _res) in enumerate(fused, 1):
+            if point_id in chunks:
+                candidates.append(chunks[point_id])
+                candidate_fused_rank[chunks[point_id]["id"]] = rank
+        if not candidates:
+            return {
+                "rankings": rankings, "fused": fused, "candidates": [], "folded": [],
+                "graph_rank": graph_rank, "reranked": [], "rr_tok": None,
+                "cand_texts": [], "timings": timings, "started": started,
+                "dense": dense_fetch, "sparse": sparse_fetch,
+            }
+        pre_dedup = len(candidates)
+        folded = []
+        if DEDUP_BY_PARENT:
+            candidates, folded = dedup_candidates_by_parent(candidates)
+        timings["fuse"] = (time.perf_counter() - _t_fuse)
+        cand_texts = [rerank_text_for(c) for c in candidates]
+        rr_k = min(top_k, len(candidates))
+        _t_rr = time.perf_counter()
+        if RERANK_BACKEND == "http":
+            reranked, rr_tok = await _async_rerank(http, query, cand_texts, rr_k)
+        else:
+            # torch 降档逃生口：只在这一处同步调用；生产 .env=http。
+            reranked, rr_tok = engine._rerank_backend.rerank(query, cand_texts, rr_k)
+        timings["rerank"] = (time.perf_counter() - _t_rr)
+        _t_parent = time.perf_counter()
+        need_parent = [candidates[idx]["point_id"] for idx, _s in reranked
+                       if not candidates[idx].get("parent_text")]
+        if need_parent:
+            by_id = {}
+            recs = await qc.retrieve(collection_name=collection, ids=need_parent,
+                                     with_payload=_payload_selector(["parent_text"]), with_vectors=False)
+            for hit in recs:
+                by_id[hit.id] = (hit.payload or {}).get("parent_text") or ""
+            for idx, _s in reranked:
+                pid = candidates[idx]["point_id"]
+                if pid in by_id:
+                    candidates[idx]["parent_text"] = by_id[pid]
+        timings["parent"] = (time.perf_counter() - _t_parent)
+        timings["total"] = (time.perf_counter() - started)
+        return {
+            "rankings": rankings, "fused": fused, "candidates": candidates,
+            "folded": folded, "pre_dedup": pre_dedup, "graph_rank": graph_rank,
+            "reranked": reranked, "rr_tok": rr_tok, "cand_texts": cand_texts,
+            "timings": timings, "started": started, "dense": dense_fetch,
+            "sparse": sparse_fetch, "candidate_fused_rank": candidate_fused_rank,
+        }
+
 # ── 检索引擎（L4：只依赖上面协议 + 纯函数）──
 # ── 稀疏召回 client 有界池（2026-11-11 审计 F7：threading.local 的根治）────────
 # 旧实现 = 每会话线程各建一份 QdrantClient（threading.local）。两个根因级问题：
@@ -5211,7 +7125,25 @@ class _SparseLease:
 
 
 class RAGEngine:
-    def __init__(self, client=None, embed=None, rerank=None):
+    def _graph_or_none(self):
+        """当前图后端；被 `_graph_reset()` 失效后自动重新握手。
+
+        返回 None 仅表示本引擎显式关闭图谱（`graph=False` 消融臂）。graph-build 在同
+        进程重建后会 close 旧句柄并清模块单例；引擎缓存的引用若不刷新，下一次检索就会
+        拿 `execute()=None` 的旧连接（2026-11-25 测试实证）。重新握手走 `_graph_backend()`
+        的单例锁，常态下只是一次全局判空，不增加可感知开销。
+        """
+        g = self._graph
+        if g is not None and getattr(g, "_conn", None) is None:
+            g = _graph_backend()
+            self._graph = g
+        return g
+
+    def __init__(self, client=None, embed=None, rerank=None, graph=None):
+        # graph=None → 必选 Kùzu 图库；False → 仅测试/消融（不暴露为部署模式）；
+        # True → 强制尝试加载（db 仍缺失时只告警，不阻塞）。默认值必须保持 None：
+        # 旧调用方 `RAGEngine()` 的行为不变，这是"默认开启"不破坏既有部署的契约。
+        self._graph = None if graph is False else _graph_backend()
         self._embed = embed
         self._rerank = rerank
         self._rerank_tok = None          # http 重排下只留 tokenizer（steps 用），不加载权重
@@ -5294,26 +7226,14 @@ class RAGEngine:
         if not client.collection_exists(self._collection_name):
             return 0
         return client.count(collection_name=self._collection_name).count
-    def _await_weights_outside_lock(self, path):
-        """把「等待权重就绪」（最长 RAG_MODEL_WAIT_SECS=900s）挪出 _model_init_lock。
-
-        持初始化锁等后台下载，会让**所有**并发回合整轮阻塞在一把只该保护"是否已加载"
-        的锁上（预热线程持锁等待时，首查询线程也一起等满 900s）。这里只做前置等待，
-        目录最终不可用时仍由锁内的 _require_model_dir 报同一条具名错误（错误文案单点）。
-        **模型加载本身必须留在锁内**：那是"同一模型两份驻留"的唯一防线，不能为并发让步。
-        """
-        if not WEIGHTS_BACKGROUND or MODEL_WAIT_SECS <= 0 or _model_dir_ready(path):
-            return
-        _wait_for_weights(path)
-
     def _get_embed(self):
-        self._await_weights_outside_lock(EMBED_MODEL_PATH)
+        # 权重就绪不再"在锁外轮询等待"：缺目录由 load_embedding_model 里的
+        # _require_model_dir 立即报具名错误（fail-fast），锁内只负责"同一模型只加载一份"。
         with self._model_init_lock:
             if self._embed is None:
                 self._embed = load_embedding_model()
             return self._embed
     def _get_rerank(self):
-        self._await_weights_outside_lock(RERANK_MODEL_PATH)
         with self._model_init_lock:
             if self._rerank is None:
                 self._rerank = load_reranker_model()
@@ -5472,9 +7392,17 @@ class RAGEngine:
         # 过滤 = 命中恒空且不报错（静默空结果）。should=任一键命中即可；未建索引的旧键
         # 走扫描，22k 点规模可接受。
         return models.Filter(should=[ models.FieldCondition(key=k, match=models.MatchValue(value=source)) for k in SOURCE_PAYLOAD_FIELDS ])
-    def hybrid_search(self, query, top_k=TOP_K, return_steps=False, source=None, book=None):
+    def _hybrid_search_legacy(self, query, top_k=TOP_K, return_steps=False, source=None, book=None, timing=None):
         source = source if source is not None else book
         steps: dict | None = {} if return_steps else None
+        # 分段计时的唯一出口（timing=None 时全部 no-op）：值是 perf_counter 的
+        # (起, 止) 绝对秒，由调用方换算成相对 turn 起点的偏移。不塞进 steps 的理由：
+        # steps 只在深追踪（return_steps=True）时构造，而分段耗时每一轮都要有。
+        _t_entry = time.perf_counter()
+
+        def _mark(name, start, end=None):
+            if timing is not None:
+                timing[name] = (start, time.perf_counter() if end is None else end)
         # 空查询守卫已移除（2026-10-29）：空/纯标点查询不再提前拦空，直接透传主链路 ——
         # 稀疏侧由 _EMPTY_SPARSE_TEXT 哨兵兜底（召回恒空 → 走下面"稀疏通道"降级条目），
         # 稠密侧照常 embed_query；空查询等价于"无可召回的普通查询"，出口仍是空结果。
@@ -5484,17 +7412,32 @@ class RAGEngine:
         # 指纹闸门（fail-closed）：每轮检索开跑前核对分块/词表指纹，通过后只核对一次；
         # 失败不置位、每轮重试（见 _check_chunk_freshness/_check_lexicon_consistency）。
         self._gate_check_collection_fingerprint(client, collection)
+        _mark("gate", _t_entry)
         query_filter = self._source_filter(source)
+        # 图谱切面的"是否启用"必须在服务端融合判据之前定：生产路径（steps=None）默认走
+        # 服务端 RRF，但它只吃 dense+sparse 两个 prefetch。只有本轮真的要挂第三路时才
+        # 退回客户端 weighted_rrf，普通查询继续保留服务端融合的快路径。
+        # plan() 是纯内存决策（Aho-Corasick + 关键词），不碰 sqlite；rank() 才在融合前跑。
+        _graph = self._graph_or_none()
+        _graph_epoch = _graph.epoch if _graph is not None else ""
+        _graph_plan = _graph.plan(query, source=source) if _graph is not None else None
         # 查询缓存命中路径（2026-11-10 组件解耦）：只省"闸门过后的整条检索链"；命中值
         # 是快照的 deepcopy，深追踪/空结果不进缓存（见 RAG_QUERY_CACHE_TTL 配置注释）。
+        # 键里带 graph epoch：graph-build 换代后 TTL 内的旧结果立即失效，不会把旧图
+        # 的扩展结果端给新语料（与 collection/build_id 同族的语义）。
         _qc = None if steps is not None else _query_cache()
         _qck = None
         if _qc is not None:
-            _qck = (query, top_k, source)
-            with _RAG_QUERY_CACHE_LOCK:
+            # 键里必须带集合名：index 切别名到同指纹的新集合时，TTL 内的旧结果不能
+            # 继续冒充新库读数（旧键只有 query/top_k/source/graph_epoch，切库后仍命中）。
+            _qck = (self._collection_name, query, top_k, source, _graph_epoch)
+            with _query_cache_lock():
                 _qcached = _qc.get(_qck)
             if _qcached is not None:
                 log(f"🟢 查询缓存命中（TTL {RAG_QUERY_CACHE_TTL}s 内）：top_k={top_k} source={source!r}")
+                if timing is not None:
+                    timing["cache_hit"] = True
+                    _mark("total", _t_entry)
                 return copy.deepcopy(_qcached)
         # 逐段计时（2026-10-29 起；2026-10-30 随 payload 合并调整口径）：检索的墙钟 =
         # 召回段 max(嵌入+稠密RTT, 稀疏RTT)（payload 随召回交付，没有独立回取 RTT）
@@ -5502,6 +7445,8 @@ class RAGEngine:
         # forward、加并发救不了 —— "还差什么"是数据问题，不是问题清单：先把三段实测出来，
         # 只按最大的那段动手（同 rerank 预算的观测理念：先观测、给建议、决定权在人）。
         _t0_recall = time.perf_counter()
+        _recall_payload = (RECALL_PAYLOAD_FIELDS if RERANK_ON != "parent"
+                           else RECALL_PAYLOAD_FIELDS + ("parent_text",))
         # 稀疏查询先编码：HTTP 嵌入是网络等待，稀疏 Qdrant 召回可在同一时间并发跑，
         # 墙钟从"嵌入 + 双路召回"降到 max(嵌入+稠密, 稀疏)。torch 后端保持原路径。
         sparse_query = sparse_encode(query)
@@ -5514,20 +7459,10 @@ class RAGEngine:
             else:
                 _degraded(steps, "稀疏通道：查询无可检索内容（纯标点/空白），且稠密通道权重为 0，本次无可用召回")
         _use_sparse = bool(RRF_SPARSE_WEIGHT) and bool(_sparse_terms)
-        # 服务端融合的可用判据（见 SERVER_FUSION 配置注释）：非默认通道权重 / 深追踪退回旧路径。
-        _use_server_fusion = (
-            SERVER_FUSION
-            and steps is None
-            and bool(RRF_DENSE_WEIGHT)
-            and _use_sparse
-            and RRF_DENSE_WEIGHT == 1.0 and RRF_SPARSE_WEIGHT == 1.0
-        )
-        if (SERVER_FUSION and not _use_server_fusion
-                and bool(RRF_DENSE_WEIGHT) and _use_sparse
-                and (RRF_DENSE_WEIGHT != 1.0 or RRF_SPARSE_WEIGHT != 1.0)
-                and not _SERVER_FUSION_WARNED):
-            globals()["_SERVER_FUSION_WARNED"] = True
-            log("ℹ️  服务端融合未启用：RRF 通道权重非默认（服务端 RRF 不接受权重），沿用客户端融合")
+        # 2026-11-21 单一固定路径：图谱必选 => 永远走客户端 N 路 RRF。
+        # 服务端融合（Qdrant FusionQuery）从运行期退役，不再存在"有图/无图换路径"的分支。
+        # 旧实现保留在 _server_fusion_points 仅作历史对照，hybrid_search 不再调用。
+        _use_server_fusion = False
         dense_query = None
         dense_hits = []
         sparse_hits = []
@@ -5539,7 +7474,10 @@ class RAGEngine:
                 # 服务端融合：仍先 embed（查询稠密向量由嵌入服务产），再一次 Query API 往返
                 # 完成"双路召回 + 服务端 RRF + 随交 payload"。墙钟 = embed + 1×RTT
                 # （旧形态是 embed ∥ 两条并发 RTT，这里把两条 RTT 合成一条）。
+                _t_embed0 = time.perf_counter()
                 dense_query = self._embedding_backend.embed_query(query)
+                _mark("recall.embed", _t_embed0)
+                _t_dual0 = time.perf_counter()
                 try:
                     _server_fused = self._server_fusion_points(
                         collection, dense_query, sparse_query, RECALL_LIMIT, RECALL_LIMIT * 2, query_filter,
@@ -5551,6 +7489,7 @@ class RAGEngine:
                     note = (f"服务端融合调用失败，本次退化为纯稠密检索: {type(exc).__name__}: {exc}；"
                             f"分词 {len((sparse_query.text or '').split())} 个 term")
                     dense_hits = _qdrant_dense_hits(client, collection, dense_query, RECALL_LIMIT, query_filter, True)
+                _mark("recall.dual", _t_dual0)
             else:
                 from concurrent.futures import ThreadPoolExecutor
                 # 并发形态定型（2026-10-30）：用**阻塞线程池**，不引入 asyncio。判据是工作
@@ -5561,24 +7500,39 @@ class RAGEngine:
                 # 稀疏 client 租借在池块**外层**：with 退出顺序与书写相反——先池 join
                 # （worker 用完 sc）再归还租借；写在里层会在 worker 还没跑完时就还了额度。
                 with _SparseLease() as sc, ThreadPoolExecutor(max_workers=1) as pool:
+                    _t_sparse0 = time.perf_counter()
                     sparse_future = pool.submit(
                         _qdrant_sparse_hits, sc, collection, sparse_query, RECALL_LIMIT, query_filter, True,
                     )
+                    _t_embed0 = time.perf_counter()
                     dense_query = self._embedding_backend.embed_query(query)
+                    _mark("recall.embed", _t_embed0)
+                    _t_dense0 = time.perf_counter()
                     dense_hits = _qdrant_dense_hits(client, collection, dense_query, RECALL_LIMIT, query_filter, True)
+                    _mark("recall.dense", _t_dense0)
                     try:
                         sparse_hits = sparse_future.result()
                     except Exception as exc:
                         note = _sparse_recall_note(exc, sparse_query)
+                    finally:
+                        # 稀疏段止于"结果可取到"（含等待），不是提交时刻：瀑布图上它才是
+                        # 与稠密段并排的那条并发腿。
+                        _mark("recall.sparse", _t_sparse0)
         else:
             if RRF_DENSE_WEIGHT:
+                _t_embed0 = time.perf_counter()
                 dense_query = self._embedding_backend.embed_query(query)
+                _mark("recall.embed", _t_embed0)
             # 租借只在 dual_channel_recall 调用期间独占（embed 在外完成，不占额度）。
+            _t_dual0 = time.perf_counter()
             with _SparseLease() as sc:
-                dense_hits, sparse_hits, note = dual_channel_recall( client, collection, dense_query, sparse_query, RECALL_LIMIT, query_filter=query_filter, with_payload=True, tolerate_sparse_error=True, use_dense=bool(RRF_DENSE_WEIGHT), use_sparse=_use_sparse, sparse_client=sc, )
+                dense_hits, sparse_hits, note = dual_channel_recall( client, collection, dense_query, sparse_query, RECALL_LIMIT, query_filter=query_filter, with_payload=_recall_payload, tolerate_sparse_error=False, use_dense=bool(RRF_DENSE_WEIGHT), use_sparse=_use_sparse, sparse_client=sc, )
+            _mark("recall.dual", _t_dual0)
         if note:
             _degraded(steps, note)
         _t0_fuse = time.perf_counter()
+        _mark("recall", _t0_recall, _t0_fuse)
+        _graph_rank = None
         if _server_fused is not None:
             # 服务端融合已在请求内完成：fused = 服务端 RRF 序（score 即服务端 RRF 分），
             # chunks 全部来自随交 payload。rankings 留空——STEP_RECALL/STEP_RRF 是
@@ -5587,6 +7541,19 @@ class RAGEngine:
             rankings = []
         else:
             rankings = channel_rankings(dense_hits, sparse_hits)
+            # ── 图谱切面：唯一一处"往候选集里加第三路" ──
+            # 位置在双路召回之后、weighted_rrf 之前：RRF 已支持 N 路，去重/重排/
+            # token 预算/生成全部零改动复用。失败只记一条降级，不抛、不阻断。
+            if _graph_plan is not None:
+                _t_graph0 = time.perf_counter()
+                _graph_rank = _graph.rank(_graph_plan)
+                _mark("graph", _t_graph0)
+                if _graph_rank.hits and GRAPH_WEIGHT:
+                    rankings.append(("graph", _graph_rank.point_ids, GRAPH_WEIGHT))
+                if steps is not None:
+                    steps[STEP_GRAPH] = _graph_rank.to_step()
+                if _graph_rank.error:
+                    _degraded(steps, f"图谱通道降级: {_graph_rank.error}")
         if steps is not None:
             steps[STEP_RECALL] = [ {"channel": ch, "rank": r, "point_id": pid} for ch, pids, _w in rankings for r, pid in enumerate(pids, 1) ]
         n_channels = max(1, len(rankings))
@@ -5610,6 +7577,18 @@ class RAGEngine:
             # 字段缺失被兜成空文本"这一种，与旧行为同形。
             for _hit in (dense_hits + sparse_hits):
                 chunks[_hit.id] = chunk_from_payload(_hit.payload, _hit.id)
+        # 图谱独有的 point_id 不在本轮双路命中里：一次批量 retrieve 补齐 payload，
+        # 后面"候选落地分块表"、父块去重、重排、上下文装配全部按原路径消费它。
+        # 只补缺、不覆盖；retrieve 失败按跳过处理（fused 里这些 id 会在候选落地时
+        # 计入 missing 并打降级，不会把整轮打成异常）。
+        if _graph_rank is not None and _graph_rank.hits:
+            _graph_only = [hit.point_id for hit in _graph_rank.hits if hit.point_id not in chunks]
+            if _graph_only:
+                try:
+                    for _hit in client.retrieve(collection_name=collection, ids=_graph_only, with_payload=_recall_payload):
+                        chunks[_hit.id] = chunk_from_payload(_hit.payload, _hit.id)
+                except Exception as exc:
+                    _degraded(steps, f"图谱候选回取失败（{type(exc).__name__}: {exc}），本次跳过 {len(_graph_only)} 条")
         if steps is not None:
             steps[STEP_RRF] = [ { "resource": resources, "score": float(score), "id": (chunks.get(point_id) or {}).get("id", str(point_id)), "text": (chunks.get(point_id) or {}).get("child_text", ""), } for point_id, score, resources in fused ]
         candidates = []
@@ -5624,6 +7603,8 @@ class RAGEngine:
         if missing:
             _degraded(steps, f"{missing} 条检索命中不在分块表中（索引可能正在重建），已跳过")
         if not candidates:
+            _mark("fuse", _t0_fuse)
+            _mark("total", _t_entry)
             return _empty_search_result(steps)
         if steps is not None:
             steps[STEP_CANDIDATES] = [[c["point_id"], c["id"]] for c in candidates]
@@ -5634,12 +7615,29 @@ class RAGEngine:
         if steps is not None:
             steps[STEP_DEDUP] = { "enabled": DEDUP_BY_PARENT, "去重前候选": pre_dedup, "kept": len(candidates), "folded": len(folded) if DEDUP_BY_PARENT else 0, "folded_ids": [c["id"] for c in folded], "说明": (TRACE_NOTES["去重"] if DEDUP_BY_PARENT else "RAG_DEDUP_BY_PARENT=0：未做父块去重，同父兄弟子块会原样进入重排"), }
         if not candidates:
+            _mark("fuse", _t0_fuse)
+            _mark("total", _t_entry)
             return _empty_search_result(steps)
         _t0_rerank = time.perf_counter()
+        _mark("fuse", _t0_fuse, _t0_rerank)
         cand_texts = [rerank_text_for(c) for c in candidates]
         rr_k = min(top_k, len(candidates))
         # 单一编排路径：torch/http 差异在适配器内部；这里只拿 (排序结果, tokenizer)。
         reranked, rr_tok = self._rerank_backend.rerank(query, cand_texts, rr_k)
+        _mark("rerank", _t0_rerank)
+        # parent_text 延迟到 top_k 再取：召回省 55% payload，代价是一次本地批量 retrieve。
+        # 严格模式：取不到就让本轮失败（上下文装配不允许空 parent_text 静默降级）。
+        _need_parent = [candidates[idx]["point_id"] for idx, _score in reranked
+                        if not candidates[idx].get("parent_text")]
+        if _need_parent:
+            _parents = {}
+            for _p in client.retrieve(collection_name=collection, ids=_need_parent,
+                                      with_payload=["parent_text"], with_vectors=False):
+                _parents[_p.id] = (_p.payload or {}).get("parent_text") or ""
+            for idx, _score in reranked:
+                _pid = candidates[idx]["point_id"]
+                if _pid in _parents:
+                    candidates[idx]["parent_text"] = _parents[_pid]
         # 三段的时间落点：召回（sparse_encode + 嵌入 + 双通道 + 随返 payload）/ 融合+落地
         # （RRF + 去重；截断机制已整体退场——见 RERANK_TOP_K 处注释）/ 重排。装配与出口
         # 同为纯 Python 的 ms 级，不单列 —— 剩余
@@ -5694,11 +7692,159 @@ class RAGEngine:
             steps[STEP_RESULT_COUNT] = { "返回": len(output), "请求 top_k": top_k, "候选池": len(candidates), "说明": TRACE_NOTES["条数"], }
             steps[STEP_CONFIDENCE] = confidence
         if _qc is not None:
-            with _RAG_QUERY_CACHE_LOCK:
+            with _query_cache_lock():
                 _qc[_qck] = copy.deepcopy(output)
+        _mark("total", _t_entry)
         if return_steps:
             return output, steps
         return output
+
+
+    # ── 生产检索入口：异步三通道 + 单一 RRF + 严格失败 ──────────────────────
+    # 旧同步实现保留为 _hybrid_search_legacy 仅供对拍；本方法不读 SERVER_FUSION、
+    # 不走 dense-only/sparse-only 回退、不把图谱当可选路径。
+    def hybrid_search(self, query, top_k=TOP_K, return_steps=False, source=None, book=None, timing=None):
+        source = source if source is not None else book
+        steps: dict | None = {} if return_steps else None
+        t_entry = time.perf_counter()
+        self._resolve_collection()
+        collection = self._collection_name
+        client = self._get_client()
+        self._gate_check_collection_fingerprint(client, collection)
+        t_gate = time.perf_counter()
+        query_filter = self._source_filter(source)
+        _graph_now = self._graph_or_none()
+        graph_epoch = _graph_now.epoch if _graph_now is not None else ""
+        _qc = None if steps is not None else _query_cache()
+        _qck = None
+        if _qc is not None:
+            _qck = (collection, query, top_k, source, graph_epoch)
+            with _query_cache_lock():
+                cached = _qc.get(_qck)
+            if cached is not None:
+                log(f"🟢 查询缓存命中（TTL {RAG_QUERY_CACHE_TTL}s 内）：top_k={top_k} source={source!r}")
+                if timing is not None:
+                    timing["gate"] = (t_entry, t_gate)
+                    timing["cache_hit"] = True
+                    timing["total"] = (t_entry, time.perf_counter())
+                return copy.deepcopy(cached)
+
+        dense_query = None
+        if EMBED_BACKEND == "torch":
+            # torch 逃生口：嵌入必须留在同步栈（torch/MPS 不适合丢进 asyncio 线程）。
+            dense_query = self._embedding_backend.embed_query(query)
+        try:
+            res = asyncio.run(_async_retrieve(
+                self, query, collection, query_filter, top_k, source, dense_query=dense_query,
+            ))
+        except RuntimeError as exc:
+            if "asyncio.run() cannot be called" in str(exc):
+                raise RuntimeError("hybrid_search 不能在已运行的事件循环内调用") from exc
+            raise
+        timings = res["timings"]
+        log(
+            f"⏱️  三通道: dense {timings.get('dense', 0):.0f}ms / "
+            f"sparse {timings.get('sparse', 0):.0f}ms / graph {timings.get('graph', 0):.0f}ms / "
+            f"rerank {timings.get('rerank', 0) * 1000:.0f}ms / total {timings.get('total', 0) * 1000:.0f}ms"
+        )
+        if timing is not None:
+            _recall_s = timings.get("recall", 0.0)
+            _recall_end = t_gate + _recall_s
+            _fuse_end = _recall_end + timings.get("fuse", 0.0)
+            _rerank_end = _fuse_end + timings.get("rerank", 0.0)
+            timing["gate"] = (t_entry, t_gate)
+            timing["recall"] = (t_gate, _recall_end)
+            timing["dense"] = (t_gate, t_gate + timings.get("dense", 0.0) / 1000.0)
+            timing["sparse"] = (t_gate, t_gate + timings.get("sparse", 0.0) / 1000.0)
+            timing["graph"] = (t_gate, t_gate + timings.get("graph", 0.0) / 1000.0)
+            timing["fuse"] = (_recall_end, _fuse_end)
+            timing["rerank"] = (_fuse_end, _rerank_end)
+            timing["total"] = (t_entry, time.perf_counter())
+
+        rankings = res["rankings"]
+        fused = res["fused"]
+        graph_rank = res["graph_rank"]
+        candidates = res["candidates"]
+        folded = res["folded"]
+        reranked = res["reranked"]
+        rr_tok = res["rr_tok"]
+        cand_texts = res["cand_texts"]
+        if steps is not None:
+            steps[STEP_SPARSE_TERMS] = sparse_terms_of(query)
+            steps[STEP_GRAPH] = graph_rank.to_step()
+            steps[STEP_RECALL] = [
+                {"channel": ch, "rank": r, "point_id": pid}
+                for ch, pids, _w in rankings for r, pid in enumerate(pids, 1)
+            ]
+            by_pid = {c["point_id"]: c for c in candidates}
+            steps[STEP_RRF] = [
+                {"resource": resources, "score": float(score),
+                 "id": (by_pid.get(point_id) or {}).get("id", str(point_id)),
+                 "text": (by_pid.get(point_id) or {}).get("child_text", "")}
+                for point_id, score, resources in fused
+            ]
+            steps[STEP_CANDIDATES] = [[c["point_id"], c["id"]] for c in candidates]
+            steps[STEP_DEDUP] = {
+                "enabled": DEDUP_BY_PARENT,
+                "去重前候选": res.get("pre_dedup", len(candidates)),
+                "kept": len(candidates),
+                "folded": len(folded),
+                "folded_ids": [c["id"] for c in folded],
+                "说明": TRACE_NOTES["去重"] if DEDUP_BY_PARENT else "RAG_DEDUP_BY_PARENT=0",
+            }
+        if not candidates:
+            if timing is not None:
+                timing["total"] = (t_entry, time.perf_counter())
+            return _empty_search_result(steps)
+
+        if steps is not None:
+            if rr_tok is None and RERANK_BACKEND == "http":
+                rr_tok = self._get_rerank_tokenizer_only()
+            rr_rows = []
+            for idx, score in reranked:
+                text = cand_texts[idx]
+                row = {
+                    "id": candidates[idx]["id"],
+                    "fused_rank": res.get("candidate_fused_rank", {}).get(candidates[idx]["id"]),
+                    "score": float(score),
+                    "tokens": len(rr_tok.encode(text)) if rr_tok is not None else None,
+                    "text": text,
+                    "scored_field": ("parent_text" if RERANK_ON == "parent" else "contextual_text"),
+                    "送入上限": None,
+                    "被截断": None if rr_tok is None else False,
+                }
+                rr_rows.append(row)
+            steps[STEP_RERANK] = rr_rows
+
+        output = []
+        for idx, score in reranked:
+            c = candidates[idx]
+            src = _source_of(c)
+            item = {
+                "id": c["id"], "child_text": c["child_text"], "parent_text": c["parent_text"],
+                "source": src, "contextual_text": c["contextual_text"],
+                "rerank_score": score, "parent_id": c.get("parent_id", ""),
+                "chunk_index": c.get("chunk_index"), "total_chunks": c.get("total_chunks"),
+            }
+            if SOURCE_FIELD != "source":
+                item[SOURCE_FIELD] = src
+            output.append(item)
+        if len(output) < top_k:
+            log(f"⚠️  去重后只有 {len(output)} 个不同父块，少于 top_k={top_k}；按实返回（不补同父子块）")
+        confidence = results_confidence(output)
+        if steps is not None:
+            steps[STEP_RESULTS] = output
+            steps[STEP_RESULT_COUNT] = {
+                "返回": len(output), "请求 top_k": top_k,
+                "候选池": len(candidates), "说明": TRACE_NOTES["条数"],
+            }
+            steps[STEP_CONFIDENCE] = confidence
+        if _qc is not None:
+            with _query_cache_lock():
+                _qc[_qck] = copy.deepcopy(output)
+        if timing is not None:
+            timing["total"] = (t_entry, time.perf_counter())
+        return (output, steps) if return_steps else output
 
 
 # ── 单轮编排 ──
@@ -5845,6 +7991,141 @@ def rewrite_query(query, history, *, num_ctx):
     return out, {"used": True, "elapsed": elapsed, "chars": len(out)}
 
 
+# ── 生成侧并行预热（2026-11-22）：把 Ollama 的模型装载搬进检索窗口 ──────────────
+# 动机：一次问答里 Ollama 只在**检索之后**才被使用，而模型装载（冷启动 3~7s；8G 机器被
+# 换页时实测 20s+）全部落在"检索结束 → 首字"这段静默期里。检索（本机 20~40s）期间
+# Ollama 完全空闲，正好拿来做装载：空 prompt 的 /api/generate 是 Ollama 官方语义的
+# "只装载不生成"，且装载参数与真请求同源（同一个 num_ctx → 同一个 runner，真请求
+# 零重载；本机实测：空 prompt 预载 3.6s 后，紧接的 chat load_duration=0.0s）。
+# 不改任何检索/生成参数、不改变答案；失败只记一条日志（增收益位，不是依赖）。
+PREWARM_ON_TURN = env_bool("RAG_PREWARM_ON_TURN", True)
+# 最小间隔（秒）：同一次请求链内多次调用不重复发；也防"连点提问"把预热堆在单槽
+# （OLLAMA_NUM_PARALLEL=1）的 Ollama 前面排队。0 = 不限制。
+PREWARM_MIN_INTERVAL_S = env_float_min("RAG_PREWARM_MIN_INTERVAL_S", 5.0, 0.0)
+
+
+def _prewarm_state():
+    """预热状态存进程级盒子：模块变量在 Streamlit 下每轮 rerun 归零，间隔闸会失效。
+
+    锁也放进盒子（而不是模块级）：否则两次 rerun 各自持一把锁去改同一个 state，
+    间隔闸形同虚设。
+    """
+    return _process_box(
+        "prewarm_state",
+        lambda: {"lock": threading.Lock(), "inflight": False, "last": 0.0, "warned": False},
+    )
+
+
+def _prewarm_generation(num_ctx):
+    """后台预热生成模型（空 prompt = 只装载不生成），与检索并行、不阻塞本轮。
+
+    只发**装载相关**参数（num_ctx / num_gpu）：采样参数与 runner 装载无关，不带；
+    也不发 keep_alive —— 驻留/卸载仍归 Ollama 服务端策略（项目不编排组件行为）。
+    """
+    if not PREWARM_ON_TURN:
+        return
+    state = _prewarm_state()
+    with state["lock"]:
+        if state["inflight"]:
+            return
+        _now = time.monotonic()
+        if PREWARM_MIN_INTERVAL_S and _now - state["last"] < PREWARM_MIN_INTERVAL_S:
+            return
+        state["inflight"] = True
+        state["last"] = _now
+
+    def _run():
+        try:
+            options = {"num_ctx": int(num_ctx)}
+            _ng = _gen_gpu_branch()["num_gpu"]
+            if _ng is not None:
+                options["num_gpu"] = _ng
+            r = _ollama_session().post(
+                f"{OLLAMA_BASE_URL}/api/generate",
+                json={"model": MODEL, "prompt": "", "options": options},
+                timeout=min(float(TIMEOUT), 300.0),
+            )
+            if r.status_code != 200 and not state["warned"]:
+                state["warned"] = True
+                log(f"⚠️  [预热] 并行预热返回 HTTP {r.status_code}: {r.text[:120]}（不影响本轮）")
+        except Exception as exc:
+            if not state["warned"]:
+                state["warned"] = True
+                log(f"⚠️  [预热] 并行预热失败（不影响本轮）: {type(exc).__name__}: {exc}")
+        finally:
+            with state["lock"]:
+                state["inflight"] = False
+
+    threading.Thread(target=_run, daemon=True, name="prewarm-gen").start()
+
+
+# ── 回答后的空闲预热（2026-11-23）：把 infinity 权重在"用户读答案"的间隙拉回内存 ──
+# 本机 8G 实测（同一台、真服务）：
+#   全冷一轮 = embed 11.9s + rerank 10.8s + 生成 11.8s ≈ 34.5s
+#   回答结束后在空闲期后台打一发 embed+rerank（约 18~28s，用户正在看答案）
+#   → 下一轮检索 = embed 7.2s + rerank 4.2s，整轮 ≈ 23.2s（-33%）
+# 为什么算"零质量"：只对**同一个已配置模型**发两发最小推理请求，不改任何检索/生成输入；
+# 新轮次一开始 token 就变，尚未开始的预热直接放弃（不与新检索抢内存）。
+POSTWARM = env_bool("RAG_POSTWARM", True)
+# 延迟（秒）：留出"答案已开始被阅读"的窗口；太早会和刚落地的生成抢内存。
+POSTWARM_DELAY_S = env_float_min("RAG_POSTWARM_DELAY_S", 12.0, 0.0)
+
+
+def _postwarm_state():
+    return _process_box(
+        "postwarm_state",
+        lambda: {"lock": threading.Lock(), "token": 0, "inflight": False},
+    )
+
+
+def _cancel_postwarm():
+    """新一轮开始：让尚未开跑的预热作废（已开跑的那发不打断，只作废后续）。"""
+    state = _postwarm_state()
+    with state["lock"]:
+        state["token"] += 1
+
+
+def _warm_infinity_once():
+    """打一发最小推理把 embeddings/rerank 拉热；失败静默（增收益位，不是依赖）。"""
+    import contextlib
+
+    with contextlib.suppress(Exception):
+        session = _model_http_session()
+        timeout = min(float(MODEL_HTTP_TIMEOUT), 120.0)
+        session.post(f"{EMBED_URL}/embeddings",
+                     json={"model": EMBED_MODEL_NAME, "input": ["预热"]}, timeout=timeout)
+        session.post(f"{RERANK_URL}/rerank",
+                     json={"model": RERANK_MODEL_NAME, "query": "预热", "documents": ["片", "段"]},
+                     timeout=timeout)
+
+
+def _schedule_postwarm():
+    """回答结束后排一次空闲预热；同一时刻只允许一个预热线程。"""
+    if not POSTWARM:
+        return
+    state = _postwarm_state()
+    with state["lock"]:
+        state["token"] += 1
+        token = state["token"]
+        if state["inflight"]:
+            return
+        state["inflight"] = True
+
+    def _run():
+        try:
+            if POSTWARM_DELAY_S:
+                time.sleep(POSTWARM_DELAY_S)
+            with state["lock"]:
+                if token != state["token"]:
+                    return      # 期间来了新轮次：放弃，别和新检索抢内存
+            _warm_infinity_once()
+        finally:
+            with state["lock"]:
+                state["inflight"] = False
+
+    threading.Thread(target=_run, daemon=True, name="postwarm").start()
+
+
 def run_turn(engine, query, history, *, top_k=None, source=None, book=None, use_context=None, num_ctx=None, num_predict=None, chat=None):
     source = source if source is not None else book
     chat = chat or _CHAT_BACKEND.stream
@@ -5856,18 +8137,50 @@ def run_turn(engine, query, history, *, top_k=None, source=None, book=None, use_
     _raw_predict = int(NUM_PREDICT if num_predict is None else num_predict)
     request_predict = _raw_predict if _raw_predict > 0 else -1
     started = time.time()
+    # 分段耗时的时间基：全程 perf_counter（单调、高分辨率），出口是「相对本轮起点的秒」。
+    # OTel 的 span 树和 turns.jsonl 的 phases 都从这一份数据生成——口径不分叉。
+    _pc0 = time.perf_counter()
+    _phases: dict = {}
+
+    def _phase(name, start, end=None, parent=None):
+        rec = {
+            "start": round(start - _pc0, 4),
+            "end": round((time.perf_counter() if end is None else end) - _pc0, 4),
+        }
+        if parent:
+            rec["parent"] = parent
+        _phases[name] = rec
     # 本函数不再做内存编排（无 gate/卸载/release，2026-10-24 定稿）：
     # 检索模型首次加载后常驻，生成模型驻留由 Ollama 服务端策略决定；进程异常由 entrypoint
     # 的进程级巡检就地重启（README §11.4）。
+    # 生成侧并行预热：检索期间 Ollama 不被使用，正好把"模型装载/显存分配"提前到那里
+    # 做（空 prompt = 只装载不生成）。这一步**不改本轮任何请求参数**，只把静默期里
+    # 本来要串行付的装载税挪到与检索并行的窗口；失败只记账（见 _prewarm_generation）。
+    _prewarm_generation(num_ctx)
+    _cancel_postwarm()      # 新轮开始：作废"上一轮排队的空闲预热"，不与本轮检索抢内存
     # 多轮检索改写：仅在开关开且 history>0 时发生（首轮零开销）；失败退回原 query
     # （rewrite_query 内部兜底，永不抛出）。改写耗时计入检索段 elapsed（它就是检索前置）。
     _rewrite_meta = None
     if RAG_REWRITE and history:
+        _t_rw0 = time.perf_counter()
         query, _rewrite_meta = rewrite_query(query, history, num_ctx=num_ctx)
-    results = engine.hybrid_search(query, top_k=top_k, source=source)
+        _phase("rewrite", _t_rw0)
+    _t_ret0 = time.perf_counter()
+    _timing: dict = {}
+    results = engine.hybrid_search(query, top_k=top_k, source=source, timing=_timing)
+    _t_ret1 = time.perf_counter()
+    _phase("retrieve", _t_ret0, _t_ret1)
+    for _span_name, _span in _timing.items():
+        if _span_name in ("cache_hit", "total"):
+            continue
+        _phase(f"retrieve.{_span_name}", _span[0], _span[1], parent="retrieve")
+    if _timing.get("cache_hit"):
+        _phases["retrieve"]["cache_hit"] = True
     confidence = results_confidence(results)
     elapsed = time.time() - started
+    _t_plan0 = time.perf_counter()
     plan = plan_generation(results, history, query, num_ctx, use_context=use_context)
+    _phase("plan", _t_plan0)
     # 唯一事件契约：首事件恒为 RETRIEVAL，之后 thinking/delta/error/done；检索为空也照常生成。
     # 诊断只报**实际发出**的内容：gen（plan["stats"]）就是装配真正执行后统计出来的
     # （context_docs_kept/context_partial/query_truncated/…），不再另拼一套 steps。
@@ -5877,14 +8190,23 @@ def run_turn(engine, query, history, *, top_k=None, source=None, book=None, use_
     # **无重试、无长度/时间闸**：本轮生成原样转发，窗口（num_ctx）与上下文移位是唯一边界；
     # 空答 / done_reason=length / 报错照原样交给上层（空答不入历史、错误照常显式）。
     _gen_t0 = time.time()
-    _gen_t0_mono = time.monotonic()
-    _first_delta_mono = None
+    _gen_pc0 = time.perf_counter()
+    # 两个"首块"口径必须分开（2026-11-22 修正）：
+    #   _first_chunk_pc = 首个**任何类型**块的时刻（思维链也算）—— 用户在页面上看到
+    #     "开始输出了"的真实时刻，也是 ttft/换页税该用的口径；
+    #   _first_delta_pc = 首个**正文**块的时刻（旧口径）—— 只用于回答"思考了多久才写正文"。
+    # 旧实现只记后者，think 开着时 300~900 个思维链 token 全被算进 "prefill"，
+    # 台账里 ttft=37.3s 而服务端 prefill 只有 9.7s，凭空多出 27s 被错记成换页税。
+    _first_chunk_pc = None
+    _first_delta_pc = None
     _done_info = None
     _error_text = None
     for kind, delta in chat(plan["messages"], num_ctx=num_ctx, num_predict=request_predict):
+        if kind in (EVENT_THINKING, EVENT_DELTA) and _first_chunk_pc is None:
+            _first_chunk_pc = time.perf_counter()
         if kind == EVENT_DELTA:
-            if _first_delta_mono is None:
-                _first_delta_mono = time.monotonic()
+            if _first_delta_pc is None:
+                _first_delta_pc = time.perf_counter()
             answer_chars += len(delta)
         elif kind == EVENT_DONE:
             # done 的字段在台账里被消费前先快照（本函数要捕 done_reason/计数，转发的
@@ -5905,12 +8227,39 @@ def run_turn(engine, query, history, *, top_k=None, source=None, book=None, use_
     # error = 失败轮；两者都不落 = 被 Stop 中断（上游 close，本轮已知许不完整，不记）──
     _status = "done" if _done_info is not None else ("error" if _error_text else "stopped")
     if _status != "stopped":
+        _gen_pc1 = time.perf_counter()
+        _phase("generate", _gen_pc0, _gen_pc1)
+        # phase 边界用**首个任何类型块**（思维链也算）：旧实现用首个正文块，think 开着时
+        # 300~900 个思维链 token 全被算进 generate.prefill，OTel 瀑布里"预填充 37s"其实是
+        # "预填充 9.7s + 思考 27s"，归因直接错。
+        if _first_chunk_pc is not None:
+            _phase("generate.prefill", _gen_pc0, _first_chunk_pc, parent="generate")
+            _phase("generate.decode", _first_chunk_pc, _gen_pc1, parent="generate")
+        if _first_delta_pc is not None and _first_chunk_pc is not None and _first_delta_pc > _first_chunk_pc:
+            _phase("generate.thinking", _first_chunk_pc, _first_delta_pc, parent="generate")
         # prompt 估算由 plan_generation 算好存在 stats 里（整轮只算一次），这里直接取用
         _prompt_tok_est = plan["stats"].get("prompt_tokens_est")
         if _prompt_tok_est is None:
             _prompt_tok_est = message_tokens(plan["messages"])
-        _ttft = round(_first_delta_mono - _gen_t0_mono, 3) if _first_delta_mono else None
+        # ttft = 请求发出 → **首个任何类型块**（思维链也算），与函数文档"正文/思维"一致：
+        # 用户看到"开始输出"就是这一刻。
+        _ttft = round(_first_chunk_pc - _gen_pc0, 3) if _first_chunk_pc is not None else None
+        # 正文首块（旧 ttft 口径）：think 开启时它比 ttft 晚得多，单列一项便于对历史数据
+        # 保留可比性（tools/turn_stats.py 若按 ttft 画图，语义由这两列自己说明）。
+        _content_first = (
+            round(_first_delta_pc - _gen_pc0, 3) if _first_delta_pc is not None else None
+        )
         _tps = _tps_from_done(_done_info)
+        # 换页税（2026-11-22）：首字墙钟 − 服务端自报 prefill = 装载/换页/排队吃掉的时间。
+        # 台账里 ttft 与 prefill_ms 各自都对，但"差"才是本机 8G 双模型栈互踢的代价：
+        # 正常应接近 0；几百 ms~几秒=模型装载；20s 量级=权重被换出后重新读盘。
+        # 只加观测，不改任何行为。
+        _prefill_ms = _ms_from_ns((_done_info or {}).get("prompt_eval_duration"))
+        _paged_in_ms = (
+            max(0, round(_ttft * 1000) - _prefill_ms)
+            if _ttft is not None and _prefill_ms is not None
+            else None
+        )
         _prefill_count = (_done_info or {}).get("prompt_eval_count")
         # prefill 比值 = 服务端实际 prefill / 装配侧估算：≈1 只有增量被 prefill（前缀缓存
         # 命中）；≫1 整段重算（多轮变慢的主因之一）。
@@ -5936,6 +8285,9 @@ def run_turn(engine, query, history, *, top_k=None, source=None, book=None, use_
             "context_tokens": plan["stats"].get("context_tokens"),
             "query_tokens": plan["stats"].get("query_tokens"),
             "over_window": bool(plan["stats"].get("over_window")),
+            # 分段耗时（相对本轮起点的秒）：OTel 的 span 树直接吃这一份，
+            # 不在 emit 侧重新计时（追溯式 span 与台账同源）。
+            "phases": _phases,
             "answer_chars": answer_chars,
             "prompt_eval_count": (_done_info or {}).get("prompt_eval_count"),
             "eval_count": (_done_info or {}).get("eval_count"),
@@ -5944,10 +8296,12 @@ def run_turn(engine, query, history, *, top_k=None, source=None, book=None, use_
             # 解码速率只取服务端的 eval_count/eval_duration，两者不可混算（一个是墙钟、
             # 一个是服务端自计，混起来会把"加载慢"记成"吐字慢"）。
             "ttft_s": _ttft,
+            "content_first_s": _content_first,
             "tps": _tps,
             "prefill_ratio": _ratio,
             "load_ms": _ms_from_ns((_done_info or {}).get("load_duration")),
-            "prefill_ms": _ms_from_ns((_done_info or {}).get("prompt_eval_duration")),
+            "prefill_ms": _prefill_ms,
+            "paged_in_ms": _paged_in_ms,
             "error": _error_text,
         }
         record_turn_stats(_turn_fields)
@@ -5963,11 +8317,14 @@ def run_turn(engine, query, history, *, top_k=None, source=None, book=None, use_
                 f"done_reason={_done_info.get('done_reason')!r} "
                 f"retrieval={elapsed:.1f}s "
                 f"ttft={_ttft if _ttft is not None else float('nan'):.1f}s "
+                f"paged_in={(_paged_in_ms or 0) / 1000:.1f}s "
                 f"tps={_tps if _tps is not None else float('nan'):.1f}"
                 + (f" 🐢 慢轮: {_hint}" if _hint else "")
             )
         else:
             log(f"🧾 单轮台账: {_error_text}")
+        # 轮末排一次空闲预热（Stop 不排：用户还在交互，预热只会抢内存）。
+        _schedule_postwarm()
 
 
 def cmd_process(args=None):
@@ -5984,162 +8341,64 @@ def cmd_process(args=None):
 # 会让 sparse 的页更新打到已删除的集合上，留下"已更新前缀 + 旧指纹后缀"的混合态。
 # 语义：拿不到锁 = 明确报错退出（exit 1）。"另一个重建正在跑"与"本次跳过重建"是两件事，
 # 后者会让调用方以为索引已经更新。
+# 实现（2026-11-18 换芯）：filelock.FileLock → fcntl.flock（内核锁）。旧手写实现
+# （O_CREAT|O_EXCL + pid/etime 判活 + PID 复用判据 + TOCTOU 复核，~120 行）整体删除：
+# 锁的生命周期交给内核 —— 持有进程正常退出、崩溃、kill -9 都由内核自动释放，不存在
+# "陈旧锁"这一状态，也就没有接管竞态与 PID 复用误判。锁文件常驻不删：flock 绑定 inode，
+# 删除后新进程会锁到新 inode（互斥失效）；filelock 的 _release 同样只 close 不 unlink。
 INDEX_LOCK_FILE = os.path.join(_ARTIFACTS_DIR, ".index.lock")
+_INDEX_LOCK = FileLock(INDEX_LOCK_FILE, timeout=0)
 
 
-def _ps_etime_seconds(pid):
-    """进程已运行秒数（ps -o etime=）。
-
-    ps 的输出形如 [[dd-]hh:]mm:ss：无天数时两个数字段是 **mm:ss**，
-    带 `dd-` 前缀时是 hh(:mm(:ss))——小时位出现与否由有没有天数决定。
-    观测工具缺席/失败返回 None（保守回退）。
-    """
-    import subprocess
+def _index_lock_holder_text():
+    """锁文件里的 `pid 起始时刻`：仅供报错展示（flock 的持有者 pid 不可查询）。"""
     try:
-        out = subprocess.run( ["ps", "-o", "etime=", "-p", str(pid)], capture_output=True, text=True, timeout=5 ).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if not out:
-        return None
-    dd, _, rest = out.partition("-")
-    has_days = bool(rest)
-    if not has_days:
-        dd, rest = "0", out
-    try:
-        days = int(dd or "0")
-        parts = [int(p) for p in rest.split(":")]
-    except ValueError:
-        return None
-    if len(parts) == 3:
-        hours, minutes, seconds = parts
-    elif len(parts) == 2:
-        # 无天数 → mm:ss；有天数 → hh:mm（ps 的秒位必定出现）
-        if has_days:
-            hours, minutes, seconds = parts[0], parts[1], 0
-        else:
-            hours, minutes, seconds = 0, parts[0], parts[1]
-    else:
-        return None
-    return days * 86400 + hours * 3600 + minutes * 60 + seconds
-
-
-def _pid_alive(pid, since=None):
-    """pid 是否还活着。判不了（权限/ps 缺席）一律按"活着"处理 —— 保守地不抢别人的锁。
-
-    PID 复用补充判据（since = 锁的写入时刻）：这个 pid 的进程启动时间晚于锁写入时刻，
-    说明它是冒名顶替的新进程（旧持有者已死、pid 被复用），锁视作陈旧。不引入该判据时，
-    容器内一次异常退出后若 pid 恰被新进程复用，index 会被永久判"有人在跑"。
-    复用判定带 ~3s 的舍入安全边际（etime 向下取整 + 时间戳截秒 + 取样偏晚三个方向的
-    误差叠加），误差窗口内按"活持有者"处理 —— 误抢活锁比多一轮竞争严重得多。
-    """
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except (PermissionError, OSError):
-        return True
-    if since is not None:
-        elapsed = _ps_etime_seconds(pid)
-        if elapsed is None:
-            # 观测工具缺席（精简容器无 ps）≠ 进程死了：按"活着"保守处理不会被误抢。
-            # 但要把判据缺席说出来——否则陈旧锁需人工清理时，用户不知道为何判不了。
-            log(f"⚠️  pid={pid} 的启动时长读取失败（ps 缺席或不可执行）："
-                "PID 复用判据不可用，按仍存活处理；确认无重建在跑后可手动删锁")
-        else:
-            # PID 复用判定必须吃进三重舍入误差（见 docstring）：etime 向下取整（started
-            # 真值可能比计算的**晚**1s）、锁时间戳 timespec 截到秒（写锁真值最多比 since
-            # **晚**1s）、now 取样晚于读 ps（+1s 级）。按下界比较：即使把 started 往早
-            # 修正 3s 也仍晚于锁写入才判复用 —— 误差窗口内的不确定一律按"活持有者"处理
-            # （抢活锁 = 本锁要防的最坏方向，宁可再多等一轮回竞争）。
-            started_lb = datetime.datetime.now() - datetime.timedelta(seconds=elapsed + 3)
-            if started_lb > since:
-                started = datetime.datetime.now() - datetime.timedelta(seconds=elapsed)
-                log(f"⚠️  pid={pid} 的启动时刻（{started:%Y-%m-%d %H:%M:%S}，含 ≤3s 舍入误差）晚于锁写入时刻"
-                    f"（{since:%Y-%m-%d %H:%M:%S}）—— 判定为 PID 复用，锁视作陈旧")
-                return False
-    return True
+        with open(INDEX_LOCK_FILE, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
 
 
 def acquire_index_lock():
     """取 index 单例锁（index 与 sparse 共用：两个重建并发会互相毁掉共享状态）；
     拿到返回锁路径，被别人持有则抛 RuntimeError（调用方报错退出）。
 
-    陈旧锁（持有 pid 已不存在：容器被杀、断电、崩溃残留）自动接管并告警 —— 否则一次异常退出
-    就会让 index 永久跑不起来（比并发更糟的失效：功能被一把死锁永久关闭）。
+    acquire(timeout=0) = 只试一次，抢不到立刻 Timeout（不等待、不跳过）。
     """
-    os.makedirs(_ARTIFACTS_DIR, exist_ok=True)
-    for _attempt in range(2):
-        try:
-            fd = os.open(INDEX_LOCK_FILE, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-        except FileExistsError:
-            try:
-                with open(INDEX_LOCK_FILE, encoding="utf-8") as f:
-                    holder = f.read().strip()
-            except OSError:
-                holder = ""
-            parts = holder.split()
-            pid = int(parts[0]) if parts and parts[0].isdigit() else None
-            # 锁的写入时刻给 PID 复用判据：启动晚于锁写入的 pid 是冒名顶替的新进程
-            lock_ts = None
-            if len(parts) > 1:
-                try:
-                    lock_ts = datetime.datetime.fromisoformat(parts[1])
-                except ValueError:
-                    lock_ts = None
-            if pid is not None and _pid_alive(pid, since=lock_ts):
-                raise RuntimeError(
-                    f"另一个 index/sparse 正在运行（pid={pid}，锁 {INDEX_LOCK_FILE}，起始 {parts[1] if len(parts) > 1 else '未知'}）——"
-                    f"并发重建会写坏同一份稠密缓存、把 sparse 写到被删除的集合上，本进程直接退出（不等待、不跳过）。"
-                    f"确认对方已结束后重跑；确实没有别的 index/sparse 在跑时删锁: rm -f {INDEX_LOCK_FILE}"
-                ) from None
-            log(f"⚠️  发现陈旧 index 锁（内容 {holder or '空'}）：持有进程已不存在，自动接管 {INDEX_LOCK_FILE}")
-            # 复核-再删（TOCTOU）：从读到 stale 内容到真正删除之间，另一接管者可能已删旧锁、
-            # 建成自己的新锁 —— 无复核地连删会让两个进程都"自认持锁"并发重建（正是本锁
-            # 防的最坏失效：写坏同一份稠密缓存、sparse 写到被删集合）。只删「同一 inode 且
-            # 内容仍是刚才读到的」这份；其余情形退出本轮重新 open 竞争（下轮 FileExists
-            # 分支再加判定）。
-            try:
-                _stamp = os.stat(INDEX_LOCK_FILE)
-                with open(INDEX_LOCK_FILE, encoding="utf-8") as _f:
-                    _holder_now = _f.read().strip()
-                if _holder_now != holder or os.stat(INDEX_LOCK_FILE).st_ino != _stamp.st_ino:
-                    log("⚠️  陈旧锁在复核时已被其他接管者改动（内容/inode 变化）：退出本轮，重开锁竞争")
-                    time.sleep(0.05)
-                    continue
-                os.remove(INDEX_LOCK_FILE)
-            except FileNotFoundError:
-                # 锁在"读到 stale"之后被另一接管者删走（它即将重建）：不报错终止 ——
-                # 重开 open 竞争才正确（下一轮要么 FileExistsError 按活锁处理，要么本进程
-                # 成功 O_EXCL 建锁）。以前 FileNotFoundError 落进 OSError 分支引导用户
-                # "手动清理" —— 删的极可能是对方的活锁，随后第三个进程并发重建。
-                continue
-            except OSError as exc:
-                # 只有"真删不掉"（权限/只读盘）才需要人工清理 —— 与"已被别人动过"区分。
-                raise RuntimeError(f"陈旧锁 {INDEX_LOCK_FILE} 删除失败（{type(exc).__name__}: {exc}），请手动清理后重跑") from None
-            continue
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+    # 先读持有者标记：抢锁失败时 filelock 打开锁文件用 O_TRUNC，现场内容已被清空，
+    # 只能在尝试前取（读到上一任/空窗时展示"未知"，不拿空串当 pid）。
+    holder = _index_lock_holder_text()
+    try:
+        _INDEX_LOCK.acquire(timeout=0)
+    except Timeout:
+        who = f"pid={holder}" if holder else "持有者信息未知"
+        raise RuntimeError(
+            f"另一个 index/sparse 正在运行（{who}，锁 {INDEX_LOCK_FILE}）——"
+            f"并发重建会写坏同一份稠密缓存、把 sparse 写到被删除的集合上，本进程直接退出（不等待、不跳过）。"
+            f"确认对方已结束后重跑；不要手动删 {INDEX_LOCK_FILE}（锁随持有进程由内核释放，删文件反而破坏互斥）。"
+        ) from None
+    # 锁内容只服务报错展示：写失败不影响互斥，告警后继续（pid 缺省为"未知"）。
+    try:
+        with open(INDEX_LOCK_FILE, "w", encoding="utf-8") as f:
             f.write(f"{os.getpid()} {datetime.datetime.now().isoformat(timespec='seconds')}\n")
-        return INDEX_LOCK_FILE
-    raise RuntimeError(f"取 index 锁失败（{INDEX_LOCK_FILE} 连续两次被抢占），请检查后重跑")
+    except OSError as exc:
+        log(f"⚠️  index 锁信息写入失败（不影响互斥，仅报错时看不到持有者 pid）: {type(exc).__name__}: {exc}")
+    return INDEX_LOCK_FILE
 
 
 def release_index_lock():
-    """释放锁。**只删自己持有的那份**（防误删接管者的锁）；失败只告警，不影响重建结果。
-    锁文件内容为空/损坏（写锁进程磁盘满截断、或接管者正在写的空窗）时不删 —— 空窗里
-    顺手 os.remove 会删掉刚接管进程尚未写入的锁，第三个进程 == 并发重建。空锁由陈旧
-    接管路径清理（holder 解析为空 pid → 判 stale → 复核后删），或人工。"""
+    """释放锁。flock 只可能释放本进程自己持有的那份（无"误删接管者锁"面）；
+    失败只告警，不影响重建结果。"""
     try:
-        with open(INDEX_LOCK_FILE, encoding="utf-8") as f:
-            parts = f.read().strip().split()
-        if parts and parts[0].isdigit() and int(parts[0]) != os.getpid():
-            log(f"⚠️  index 锁 {INDEX_LOCK_FILE} 现在属于 pid={parts[0]}，不由本进程删除")
+        if not _INDEX_LOCK.is_locked:
             return
-        if not parts:
-            log(f"⚠️  index 锁 {INDEX_LOCK_FILE} 内容为空/损坏（可能是别的接管者正写锁）：不删，由接管者或人工清理")
-            return
-        os.remove(INDEX_LOCK_FILE)
-    except FileNotFoundError:
-        pass
+        # 清空持有者标记：下一个持有者写自己的之前，宁可展示"未知"也不显示上一任 pid。
+        try:
+            with open(INDEX_LOCK_FILE, "w", encoding="utf-8"):
+                pass
+        except OSError:
+            pass
+        _INDEX_LOCK.release()
     except Exception as exc:
         log(f"⚠️  释放 index 锁失败（不影响本次重建结果）: {type(exc).__name__}: {exc}")
 
@@ -6153,53 +8412,11 @@ def cmd_index(args=None):
         return 1
     try:
         # finally 覆盖正常返回、异常与 Ctrl-C（KeyboardInterrupt 也走 finally）：
-        # 绝不因为一次中断把锁留在盘上。
+        # 正常路径尽早释放；即使进程直接死亡，flock 也由内核回收，不存在"锁留在盘上"。
         build_index()
     finally:
         release_index_lock()
     return 0
-
-
-def _port_in_use(port):
-    import socket
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.settimeout(0.5)
-        try:
-            s.connect(("127.0.0.1", port))
-            return True
-        except OSError:
-            return False
-
-
-def _streamlit_pids():
-    """本项目的 streamlit 进程：先按宽模式抓候选，再按**本文件绝对路径**逐 pid 核对命令行。
-    纯 `streamlit run .*chatbot\.py` 模式会把其他项目里同名 chatbot.py 的实例认作本项目
-    （serve 直接退 0、"重启提示"的 pkill 把对方杀掉）。无法读到命令行（精简容器无 ps）时
-    放弃核对、退回宽模式结果（保守：自家重启提示别误伤）。"""
-    import re
-    import subprocess
-    try:
-        out = subprocess.run(["pgrep", "-f", r"streamlit run .*chatbot\.py"], capture_output=True, text=True, timeout=5).stdout
-        candidates = [int(p) for p in out.split() if p.isdigit() and int(p) != os.getpid()]
-    except (OSError, subprocess.SubprocessError):
-        return []
-    mine = os.path.abspath(__file__)
-    result = []
-    for pid in candidates:
-        try:
-            cmdline = subprocess.run(
-                ["ps", "-ww", "-o", "command=", "-p", str(pid)],
-                capture_output=True, text=True, timeout=5,
-            ).stdout.strip()
-        except (OSError, subprocess.SubprocessError):
-            cmdline = ""
-        if not cmdline:
-            result.append(pid)   # 核对手段缺席：按原宽模式行为放行
-        elif re.search(rf"streamlit run\s+(\"|')?({re.escape(mine)}|{re.escape(os.path.basename(mine))}(\s|\"|'|$))", cmdline):
-            # 绝对路径命中，或相对路径 `streamlit run chatbot.py`（相对启动无法反查目录，
-            # 保守放行 —— 只影响提示语，不再随意 pkill）。
-            result.append(pid)
-    return result
 
 
 def _corpus_has_searchable_content():
@@ -6230,166 +8447,81 @@ def _corpus_has_searchable_content():
     return False
 
 
-def _qdrant_gate():
-    """serve/api 共用的启动门禁：连不上或集合为空则报错退出，返回 (coll, count)。
-
-    门禁 client 只服务这次启动检查，不向下传（真正的 client 由 RAGEngine 自建）——
-    以前把它 return 出去却被调用方丢弃，服务进程里白挂一个没人关的连接池。
-    """
-    from qdrant_client import QdrantClient
-    client = QdrantClient(host=QDRANT_HOST, port=QDRANT_PORT, api_key=QDRANT_API_KEY, timeout=QDRANT_TIMEOUT)
-    try:
-        coll = resolve_collection_name(client)
-        if _state_ref().alias_degraded:
-            log(f"⚠️  集合别名不可用，直接读 {COLLECTION_NAME}：当前检索不读索引目标集合，切别名（index 重建）后不会自动跟随")
-        try:
-            count = 0 if not client.collection_exists(coll) else client.count(collection_name=coll).count
-        except Exception as exc:
-            log(f"错误: 连不上向量数据库 {QDRANT_HOST}:{QDRANT_PORT}")
-            log(f"  原因: {type(exc).__name__}: {exc}")
-            log("  请先确认服务已启动: docker compose up -d")
-            sys.exit(1)
-        if count == 0:
-            # 0 条 ≠ 一律"没构建"：corpus 是空目录（或全部只含封面页）时这是"已清空"
-            # 的**合法终态**（见 build_chunks / build_index 的清空语义），让用户原样启动
-            # 空知识库，只提示检索将零命中；语料非空才是"没建库"，指路重跑。
-            if _corpus_has_searchable_content():
-                log("错误: 向量数据库为空（corpus 非空但从未构建）")
-                log("请先运行:")
-                log("  python chatbot.py process")
-                log("  python chatbot.py index")
-                sys.exit(1)
-            log("⚠️  语料已清空，知识库为空: 欢迎使用，但检索将一律零命中（问答退化为纯对话）")
-            return coll, count
-        return coll, count
-    finally:
-        try:
-            client.close()  # 不留无主连接池；老版本 qdrant-client 没有 close 就等 GC
-        except Exception:
-            pass
-
-
 def cmd_serve(args=None):
-    coll, count = _qdrant_gate()
-    log(f"向量数据库: {coll} {count} 条记录")
-    log(f"Qdrant服务: {QDRANT_HOST}:{QDRANT_PORT}")
-    # 端口唯一来源 = APP_PORT（模块级 env_int_any；硬编码时代见该定义处的注释）。
-    if _port_in_use(APP_PORT):
-        pids = _streamlit_pids()
-        if not pids:
-            log(f"错误: 端口 {APP_PORT} 已被其它进程占用，但没找到本项目启动的 Streamlit。")
-            log(f"  请先确认占用者: lsof -nP -iTCP:{APP_PORT} -sTCP:LISTEN")
-            sys.exit(1)
-        log(f"Streamlit 服务已在运行: http://localhost:{APP_PORT}")
-        log("改过代码务必重启：进程里跑的是启动时导入的旧模块。")
-        log(r"  重启: pkill -f 'streamlit run .*chatbot\.py' && python chatbot.py serve")
-        log(f"  当前 PID: {', '.join(map(str, pids))}")
-        sys.exit(0)
-    log("启动 Streamlit 服务...")
-    log(f"服务地址: http://localhost:{APP_PORT}  （按 Ctrl+C 停止）")
-    log("")
-    # 必须与 .streamlit/config.toml 的 address = "127.0.0.1" 一致。CLI 优先级高于该文件，
-    # 传 "::" 会把只监听回环的配置静默改写成监听全部网卡（含公网 v6），与配置文件意图相反。
-    # 端口显式传 APP_PORT：CLI 优先级高于 config.toml，覆盖 RAG_LOCAL_PORT 时两者同步。
-    os.execv(sys.executable, [ sys.executable, "-m", "streamlit", "run", __file__, "--server.address", "127.0.0.1", "--server.port", str(APP_PORT), "--server.headless", "true", ])
+    """真服务单源：只把 env 的地址/端口翻译成 streamlit argv，然后 exec（无门禁、无守卫）。
 
-
-def _http_ready(url, timeout=1.0):
-    import urllib.error
-    import urllib.request
-    try:
-        with urllib.request.urlopen(url, timeout=timeout) as response:
-            return 200 <= response.status < 500
-    except urllib.error.HTTPError as exc:
-        # urlopen 对 ≥400 **抛 HTTPError 而非返回 response**（控制流到不了上面的区间比较）：
-        # 旧写法里 "4xx 也算就绪" 的分支是死代码，4xx 一律被 except 吞成 False —— 端点
-        # 对探针配了鉴权/返回 403-404 会让 cmd_all 空等 120s 后误判"依赖未就绪"重启容器。
-        # 能拿到 code 就说明服务在应答：4xx 按就绪（保留原区间意图），5xx 仍未就绪。
-        return exc.code < 500
-    except Exception:
-        return False
-
-
-def _wait_http_ready(name, url, timeout, proc=None):
-    """等子进程的 HTTP 就绪；可选传 proc 做**存活探测**。
-
-    proc 存在且已退出 = "永远不会就绪"：继续空等满 timeout 只会把真实死因（端口未监听、
-    进程崩了）混进超时话术里（2026-10-31 远程 DeployFailed 现场就是这样：qdrant 120s 未
-    就绪行把"进程启动期挂住/退出"与"载入慢"混成一句，二义性让人无法定向）。提前退出留
-    rc 给日志，超时与否都给出可行动的归因。
+    启动门禁（Qdrant/Ollama/图/指纹/infinity）已收敛到 probe（supervisord priority 20）；
+    priority 只保证 probe 先 spawn，不等待其完成——app 与 probe 并行，7860 先监听。
+    本函数是 supervisord app program 的 argv 单点，也是 `python chatbot.py serve` 的直跑入口。
     """
-    import time
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if _http_ready(url):
-            log(f"[all] {name} 就绪: {url}")
-            return True
-        if proc is not None:
-            rc = proc.poll()
-            if rc is not None:
-                log(f"⚠️  [all] {name} 进程已退出（rc={rc}），不再等待: {url}")
-                return False
-        time.sleep(1)
-    log(f"⚠️  [all] {name} {timeout}s 未就绪: {url}")
-    return False
+    address = (os.getenv("RAG_BIND_ADDRESS") or "127.0.0.1").strip() or "127.0.0.1"
+    log(f"启动 Streamlit 服务: http://{address}:{APP_PORT}")
+    # --server.address/--server.port 显式传：CLI 优先级高于 .streamlit/config.toml，
+    # 覆盖 RAG_LOCAL_PORT 时两者同步；RAG_BIND_ADDRESS 缺省 127.0.0.1（与 config.toml
+    # 回环意图一致），容器由 Dockerfile ENV 设 0.0.0.0。headless=true：无浏览器环境不挂 UI。
+    os.execv(sys.executable, [ sys.executable, "-m", "streamlit", "run", __file__, "--server.address", address, "--server.port", str(APP_PORT), "--server.headless", "true", ])
 
 
-def _wait_infinity_ready(port, embed_model, rerank_model, budget):
-    """cmd_all 后台线程的 infinity 就绪探测：两段式，返回 (ok, 已用秒, 归因)。
+def _retry_session(budget, status_retries=3):
+    """带重试的 HTTP 会话：**等待与重试全部交给 urllib3.Retry 组件**，本文件不写循环。
 
-    段一"端口/合约"：/health 与 /v1/health 双候选轮询（start.sh _infinity_ok 同款；0.0.76
-    实测 /v1/health 是 404、只有裸 /health 生效）。段二"真就绪"：POST /v1/embeddings 与
-    /v1/rerank 各真打一发——绑票本身已是 lifespan（装载+warmup）完成之后（2026-10-31 实证），
-    两侧都 200 算就绪并顺带预热首轮前向（用户第一问不背冷启动）；若某版本又改"先绑票后装",
-    老语义下两段式仍能拦住"端口在不可算"的半成品。双段共享 budget（RAG_INFINITY_WAIT 秒）；
-    请求级超时 = max(30, min(150, 剩余))，加载期服务端挂起不误杀（batch 8：终端 2vCPU 冷启动
-    预算远小于 .env 的 1200）。日志只打跃迁，轮询不留痕。
+    项目纪律（2026-11-22）：不手写轮询/自旋/sleep 等待——那不是业务逻辑，是传输层的
+    职责，已由生态组件实现（HTTPAdapter + Retry：连接级指数退避、5xx 自动重试；
+    "服务端还在装载"的等待由 read 超时承担）。本函数只做参数换算：把 budget（允许
+    等的秒数）折算成连接重试次数（指数退避 2/4/8…s，单次上限 120s），sleep 由组件做。
     """
-    import time
-
     import requests
-    base = f"http://127.0.0.1:{port}"
+    from requests.adapters import HTTPAdapter
+    from urllib3.util.retry import Retry
+
+    budget = max(10.0, float(budget))
+    retries, slept = 1, 0.0
+    while slept < budget and retries < 8:
+        slept += min(120.0, 2.0 ** (retries + 1))
+        retries += 1
     session = requests.Session()
     session.trust_env = False   # 127.0.0.1 不吃任何系统代理
+    session.mount("http://", HTTPAdapter(max_retries=Retry(
+        total=retries + status_retries,
+        connect=retries,          # 端口还没起：组件按指数退避重连
+        read=2, status=status_retries,    # 5xx（装载中）自动重试
+        other=0,
+        backoff_factor=2.0,
+        status_forcelist=(500, 502, 503, 504),
+        allowed_methods=frozenset({"GET", "POST"}),
+        raise_on_status=False,
+    )))
+    return session
+
+
+def _probe_infinity(port, embed_model, rerank_model, budget):
+    """infinity 真就绪探测：返回 (ok, 已用秒, 归因)。
+
+    旧实现是 while + sleep(1/2) 自旋：先轮询 /health 再轮询两次真打，属于"自己写等待"。
+    现在只发**两发请求**（embeddings 一发、rerank 一发）：端口未起由 urllib3.Retry 的
+    connect 重试兜底，模型装载期由 read 超时兜底（服务端装载完成前不返回），瞬时 5xx
+    由 status 重试兜底——全部是组件行为，本函数没有循环也没有 sleep。
+    两侧都 200 = 就绪，并顺带预热首轮前向（用户第一问不背冷启动）。
+    """
+    base = f"http://127.0.0.1:{port}"
+    # 读超时平分给两发请求，下限 30s：装载期服务端挂起不误杀。
+    read_to = max(30.0, float(budget) / 2.0)
+    session = _retry_session(budget)
     started = time.time()
-    announced = False
-    last_emb = last_rr = None
 
-    while True:
-        if time.time() >= started + budget:
-            return False, time.time() - started, f"预算耗尽（最后 embeddings={last_emb} rerank={last_rr}）"
-        up = None
-        for path in ("/v1/health", "/health"):
-            try:
-                if session.get(base + path, timeout=3).status_code == 200:
-                    up = path
-                    break
-            except requests.RequestException:
-                pass
-        if up is None:
-            time.sleep(1)
-            continue
-        if not announced:
-            announced = True
-            log(f"[all] infinity 端口已监听（{up} 200），embeddings/rerank 装载探测中…")
+    def _post(path, body):
+        try:
+            return session.post(f"{base}{path}", json=body, timeout=(3.0, read_to)).status_code
+        except Exception as exc:
+            return type(exc).__name__
 
-        remaining = started + budget - time.time()
-
-        def _post(path, body, _to=max(30.0, min(150.0, remaining)), _base=base, _s=session):
-            try:
-                return _s.post(f"{_base}{path}", json=body, timeout=_to).status_code
-            except Exception as exc:
-                return f"{exc.__class__.__name__}"
-
-        last_emb = _post("/v1/embeddings", {"model": embed_model, "input": ["就绪探测"]})
-        if last_emb != 200:
-            time.sleep(2)
-            continue
-        last_rr = _post("/v1/rerank", {"model": rerank_model, "query": "就绪探测", "documents": ["片", "段"]})
-        if last_rr != 200:
-            time.sleep(2)
-            continue
-        return True, time.time() - started, f"embeddings({last_emb})+rerank({last_rr})"
+    emb = _post("/v1/embeddings", {"model": embed_model, "input": ["就绪探测"]})
+    if emb != 200:
+        return False, time.time() - started, f"embeddings={emb}"
+    rr = _post("/v1/rerank", {"model": rerank_model, "query": "就绪探测", "documents": ["片", "段"]})
+    if rr != 200:
+        return False, time.time() - started, f"rerank={rr}"
+    return True, time.time() - started, f"embeddings({emb})+rerank({rr})"
 
 
 
@@ -6442,342 +8574,30 @@ def _ensure_ollama_model(env, ollama_bin):
                 "PARAMETER stop </s>\n"
             )
     except OSError as exc:
-        log(f"❌ [all] 无法写 Modelfile: {type(exc).__name__}: {exc}")
+        log(f"❌ [probe] 无法写 Modelfile: {type(exc).__name__}: {exc}")
         return False
-    log(f"[all] ollama create {model} <- {os.path.basename(gguf)}")
+    log(f"[probe] ollama create {model} <- {os.path.basename(gguf)}")
     try:
         result = subprocess.run(
             [ollama_bin, "create", model, "-f", modelfile],
             env=env, capture_output=True, text=True, timeout=1800,
         )
     except Exception as exc:
-        log(f"❌ [all] ollama create 异常: {type(exc).__name__}: {exc}")
+        log(f"❌ [probe] ollama create 异常: {type(exc).__name__}: {exc}")
         return False
     if result.returncode != 0:
-        log(f"❌ [all] ollama create 失败: {(result.stderr or result.stdout)[-500:]}")
+        log(f"❌ [probe] ollama create 失败: {(result.stderr or result.stdout)[-500:]}")
         return False
     return _ollama_models_present(models_dir)
 
 
-# ── 容器启动期模型装载（2026-10-27 最快化定案：烤镜像为主，本套件=校验+落位+兜底） ──
-def _baked_models_ready(app_models):
-    """镜像是否已烤入检索权重（两组同时在且是真实目录）：真的才把镜像当装载根。
-
-    真实目录 = isdir 且非 symlink——烤镜像 COPY 出来是真目录；运行期落位在
-    ./models 下建的 symlink 不算（它指向持久盘，不重复计入）。
-    """
-    for group in ("bge-m3", "bge-reranker-v2-m3"):
-        p = os.path.join(app_models, group)
-        if not (os.path.isdir(p) and not os.path.islink(p)):
-            return False
-    return True
-
-
-def _runtime_models_root():
-    """运行期模型装载根目录：显式 env > 烤镜像真实目录 > 魔搭持久盘 > 应用目录。
-
-    烤镜像优先：镜像里 /app/models/<组> 已是真实目录（构建期烧入），Running 即用、
-    零下载零拷贝——哪怕持久盘"看起来可用"，也不能舍近求远再去下一遍 4.9G。
-    烤不了才走持久盘（"冷启动只痛一次"：首启把权重下到 /mnt/workspace/models，
-    此后容器重建零下载命中）；都没有则退化 ./models，每次启动当冷启动处理
-    （fetch-models 逐文件按字节尺寸幂等跳过，不会重复下载）。
-    """
-    explicit = (os.getenv("RAG_RUNTIME_MODELS_DIR") or "").strip()
-    if explicit:
-        return os.path.abspath(os.path.expanduser(explicit))
-    app_models = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")
-    if _baked_models_ready(app_models):
-        return app_models
-    if os.path.isdir("/mnt/workspace"):
-        return "/mnt/workspace/models"
-    return app_models
-
-
-def _models_group_complete(env, base, group, app_root=None):
-    """组级"大概率就绪"判定：只锚定每组**最大的**那个文件（bge-m3=pytorch_model.bin、
-    reranker=model.safetensors、gguf=任意 >100MB 的 .gguf）——大文件是组内最后一个
-    下载项，它完整 ⇒ 轮内校验器曾整体放行；残缺/回滚态仍会被 fetch-models 的逐文件
-    字节尺寸 fail-closed 校验接住。这样热启动跑三个 stat 就定案，不必全清单比对。
-
-    gguf 是多候选：GGUF 可能烤在 /app/ollama_models（镜像层）、挂在 OLLAMA_MODELS
-    （ollama blob 库同目录）、或由兜底装到 base/_gguf——烤镜像态下 base/_gguf 并
-    不存在，只查那里会把烤好的镜像误判缺组、白跑一遍下载。
-    """
-    import glob
-    if group == "gguf":
-        app_root = app_root or os.path.dirname(os.path.abspath(__file__))
-        candidate_dirs = (
-            os.path.join(base, "_gguf"),
-            (env.get("OLLAMA_MODELS") or "").strip(),
-            os.path.join(app_root, "ollama_models"),
-        )
-        for d in candidate_dirs:
-            if not d or not os.path.isdir(d):
-                continue
-            # exists 过滤：悬空 symlink（上次权重目录被清掉的残骸）会被 glob 命中、
-            # 让 getsize 直接炸 FileNotFoundError——过滤后它就归为"不存在"，缺组
-            # 判定照常走缺分支。
-            hits = [p for p in glob.glob(os.path.join(d, "*.gguf")) if os.path.exists(p)]
-            if any(os.path.getsize(p) > 100_000_000 for p in hits):
-                return True
-        return False
-    d = os.path.join(base, group)
-    if not os.path.isdir(d):
-        return False
-    _KEY = {"bge-m3": "pytorch_model.bin", "bge-reranker-v2-m3": "model.safetensors"}
-    p = os.path.join(d, _KEY[group])
-    return os.path.isfile(p) and os.path.getsize(p) > 50_000_000
-
-
-def _ensure_runtime_models(env, app_root):
-    """启动期模型装载：烤镜像为主——先校验镜像/持久盘权重，缺什么才补什么（幂等）。
-
-    装载根：RAG_RUNTIME_MODELS_DIR 显式 > /mnt/workspace/models（持久盘） > ./models。
-    下载复用仓库唯一 start.sh fetch-models（组内 3 轮 aria2 多连接 + curl 断点续传 +
-    逐文件字节尺寸 fail-closed 校验）。装载后做"字面量落位"：.env 的相对路径
-    （./models/<组>）与 OLLAMA_MODELS 的 *.gguf 用 symlink 指向装载根——真实目录
-    已在（烤镜像态/本地直跑）跳过，已指向目标跳过，只缺才建；symlink 建不了（只读
-    盘面等）回退改写 env 绝对路径：.env 由 python-dotenv 读取且默认不覆盖已有
-    os.environ，子进程 import 时改写必然生效。
-    失败一律 return False → cmd_all 退出容器交平台重启（磁盘上已下载字节留盘续传，
-    不会每次从零）。
-    """
-    import glob
-    import subprocess
-    base = _runtime_models_root()
-    missing = [g for g in ("bge-m3", "bge-reranker-v2-m3", "gguf")
-               if not _models_group_complete(env, base, g, app_root)]
-    # 组级锚点只看最大文件（pytorch_model.bin），看不见 ST 池化元文件——modules.json
-    # 要求的 1_Pooling/config.json 若缺，infinity 的 ST 引擎把模型路径当 HF repo id
-    # 去 snapshot_download → HFValidationError rc=3（2026-10-31 本地实证）。补判：
-    # 缺就把 bge-m3 组放进 missing 重拉一遍（fetch-models 逐文件按字节尺寸幂等跳过，
-    # 已完整的 2.1G 不会重下，实际只取这 191B 锚定镜面文件）。
-    if "bge-m3" not in missing \
-            and not os.path.exists(os.path.join(app_root, "models", "bge-m3", "1_Pooling", "config.json")):
-        missing.append("bge-m3")
-        log("📦 [模型装载] bge-m3 缺 1_Pooling/config.json（ST 池化元文件）→ fetch-models 补齐")
-    # 老镜像时代（烤权重 + entrypoint symlink 落位）会在持久盘留下指向 /app/... 的
-    # symlink —— 容器重建后全部悬空；fetch-models 在这种 link 上 mkdir 会失败导致
-    # 启动死循环。缺组前先清掉 symlink 残留（真实目录不动，那个能直接复用）。
-    for g in missing:
-        p = os.path.join(base, "_gguf" if g == "gguf" else g)
-        if os.path.islink(p):
-            try:
-                os.unlink(p)
-                log(f"📦 [模型装载] 清理旧镜像残留 symlink: {p}")
-            except OSError as exc:
-                log(f"❌ [模型装载] 无法清理残留 symlink {p}: {exc.__class__.__name__}: {exc}")
-                return False
-    if missing:
-        log(f"📦 [模型装载] 根目录={base}；缺组: {','.join(missing)}"
-            f"→ start.sh fetch-models 开拉（多连接+断点续传，进度直落日志）")
-        try:
-            proc = subprocess.run(
-                ["bash", os.path.join(app_root, "start.sh"), "fetch-models", base, *missing],
-                cwd=app_root, env=env,
-            )
-        except OSError as exc:
-            log(f"❌ [模型装载] fetch-models 起跑失败: {type(exc).__name__}: {exc}")
-            return False
-        if proc.returncode != 0:
-            log(f"❌ [模型装载] fetch-models 失败（code={proc.returncode}）——已下载字节留盘续传，"
-                f"容器退出交平台重启")
-            return False
-    else:
-        log(f"📦 [模型装载] 全部就绪（零下载命中）: {base}")
-
-    # ── 字面量落位：.env 相对路径（./models/<组>）与 OLLAMA_MODELS 的 *.gguf ──
-    models_dir = os.path.join(app_root, "models")
-    ollama_dir = env.get("OLLAMA_MODELS") or os.path.join(app_root, "ollama_models")
-    os.makedirs(models_dir, exist_ok=True)
-    os.makedirs(ollama_dir, exist_ok=True)
-    links = [
-        (os.path.join(models_dir, "bge-m3"), os.path.join(base, "bge-m3"),
-         ("RAG_EMBED_MODEL_PATH", os.path.join(base, "bge-m3"))),
-        (os.path.join(models_dir, "bge-reranker-v2-m3"), os.path.join(base, "bge-reranker-v2-m3"),
-         ("RAG_RERANK_MODEL_PATH", os.path.join(base, "bge-reranker-v2-m3"))),
-    ]
-    gguf_path = None   # 已就绪 GGUF 的路径（>100MB 判过）：兜底=base/_gguf、烤镜像=ollama_models
-    for _d in (os.path.join(base, "_gguf"), os.path.join(app_root, "ollama_models"), ollama_dir):
-        bigs = [p for p in sorted(glob.glob(os.path.join(_d, "*.gguf")))
-                if os.path.exists(p) and os.path.getsize(p) > 100_000_000]
-        if bigs:
-            gguf_path = bigs[0]
-            break
-    if gguf_path and os.path.abspath(os.path.dirname(gguf_path)) != os.path.abspath(ollama_dir):
-        # GGUF 不在 Ollama blob 库里 → symlink 挂进去（ollama create 从这里取权重）；
-        # 已经在就什么都不做——避免给自己建自指 symlink。回退值也要指向真能找到
-        # GGUF 的那个目录，而不是死的 base/_gguf（烤镜像态下它不存在）。
-        links.append((os.path.join(ollama_dir, os.path.basename(gguf_path)), gguf_path,
-                      ("OLLAMA_MODELS", os.path.dirname(gguf_path))))
-    for link, target, rewrite in links:
-        rel = os.path.relpath(link, app_root)
-        if os.path.exists(link) and not os.path.islink(link):
-            log(f"📦 [模型落位] {rel}（真实目录已在，跳过）")
-            continue
-        if os.path.islink(link) and os.path.realpath(link) == os.path.realpath(target):
-            log(f"📦 [模型落位] {rel}（已指向 {target}，跳过）")
-            continue
-        try:
-            if os.path.islink(link):
-                os.unlink(link)
-            os.symlink(target, link)
-            log(f"📦 [模型落位] {rel} → {target}")
-        except OSError as exc:
-            var, val = rewrite
-            env[var] = val
-            log(f"📦 [模型落位] symlink 不可建（{exc.__class__.__name__}）→ 改写 {var}={val}")
-    return True
-
-
-def _infinity_spec(root, env=None):
-    """容器 `cmd_all` 的 infinity 启动 spec：返回 (argv 或 None, 失败原因或 None)。
-
-    http 后端（2026-10-30 起 .env=http/http）下 cmd_all 要托管的第 4 个进程：bge-m3 +
-    bge-reranker-v2-m3 同实例托管，--model-id/--served-model-name 成对重复传、名字
-    逐字对齐 .env 的 RAG_*_MODEL_NAME（客户端按名调用）。与 start.sh 的
-    _ensure_infinity **同构**（本地由它编排；容器里没有 shell，改由这里编排——
-    这是 2026-10-30 反思发现的部署断点：旧三进程时代容器内 8001 无人监听，第一轮
-    检索必炸）。
-    路径/名字/端口读调用方传进来的**子进程 env**（cmd_all 传 env；缺省 os.environ），
-    不读 import 时常量：_ensure_runtime_models 的落位改写发生在 import 之后，且只写
-    children env dict（不回写 os.environ）——读 os.environ 看不到改写后的值。
-    --model-id 用 env 值**原样**传（与 start.sh 同构；本地 .env 是 "./models/bge-m3"，
-    子进程 cwd=root ⇒ 解析为 /app/models/bge-m3；落位改写产物是绝对路径，同样合法）。
-    存在性校验用 abspath 对照 root，不受进程 cwd 影响。
-    --device 默认 auto（容器无 GPU → cpu，与本地同语义）。
-    --dtype 由 runtime_infinity_dtype() 推导（2026-11-01 用户决策"按启动时内存预算选"）：
-    显式 RAG_INFINITY_DTYPE=float16/float32 优先；空/auto 时按机器内存预算档（GPU<16G→fp16、
-    GPU≥16G→fp32、CPU→fp32），与 index 构建预检共用同一函数，保证两端同档。
-    --no-model-warmup（2026-11-1 新增）：infinity 的 warmup calibration 每次冷启动都跑
-    （batch=8 时两模型四组计时 40-80s，本地实证 10.8s+26.7s@快CPU；容器 174s 就绪里
-    占大头）。检索闸门的就绪探测**本来就真打一发 embeddings/rerank**——正是预热动作，
-    calibration 省掉后 boot 显著变短；队列计时退回缺省 4e-3 也无害（只是排队节流）。
-    """
-    import shutil
-    if EMBED_BACKEND != "http" and RERANK_BACKEND != "http":
-        return None, None
-    scope = env if env is not None else os.environ
-    emb = (scope.get("RAG_EMBED_MODEL_PATH") or "").strip()
-    rer = (scope.get("RAG_RERANK_MODEL_PATH") or "").strip()
-    if not emb or not rer:
-        return None, "http 后端需要 .env 配置 RAG_EMBED_MODEL_PATH / RAG_RERANK_MODEL_PATH"
-    emb_bin = shutil.which("infinity_emb")
-    if not emb_bin:
-        return None, "http 后端需要 infinity_emb：本地 pip install infinity-emb（GPU 机器装 CUDA 版 torch）；容器由 Dockerfile 应用层 pip 装 infinity-emb[torch,server]"
-    emb_dir = os.path.abspath(os.path.join(root, emb))
-    rer_dir = os.path.abspath(os.path.join(root, rer))
-    if not os.path.isdir(emb_dir):
-        return None, f"缺少嵌入模型目录: {emb_dir}（fetch-models 兜底或检查镜像烤入层）"
-    if not os.path.isdir(rer_dir):
-        return None, f"缺少重排模型目录: {rer_dir}（fetch-models 兜底或检查镜像烤入层）"
-    port = (scope.get("RAG_INFINITY_PORT") or "8001").strip()
-    batch = (scope.get("RAG_INFINITY_BATCH") or "32").strip()
-    device = (scope.get("RAG_INFINITY_DEVICE") or "auto").strip()
-    dtype = runtime_infinity_dtype(scope)
-    argv = [
-        emb_bin, "v2",
-        "--host", "127.0.0.1", "--port", port, "--url-prefix", "/v1",
-        "--engine", "torch", "--device", device,
-        "--dtype", dtype,
-        "--batch-size", batch,
-        "--no-model-warmup",
-        "--model-id", emb, "--served-model-name", scope.get("RAG_EMBED_MODEL_NAME") or EMBED_MODEL_NAME,
-        "--model-id", rer, "--served-model-name", scope.get("RAG_RERANK_MODEL_NAME") or RERANK_MODEL_NAME,
-    ]
-    return argv, None
-
-
-# infinity 就绪预算（秒）的唯一缺省定义（2026-11-11 审计 A3 收敛）：此前 cmd_all 的
-# 等待线程兜底 "900"、预热线程兜底 900 再 cap 300、start.sh 兜底 300 —— 同一个"没配"
-# 有三种答案。normative 缺省 = 300s 只在这里定义一次；.env 显式设 1200（容器 2vCPU
-# 冷启动实测预算，见 .env 检索侧段）。start.sh 在 .env 没写该键时才问这里（见 start.sh）。
+# infinity 就绪预算（秒）的唯一缺省定义（2026-11-11 审计 A3 收敛；2026-11-22 服务消亡后
+# 仍单点）：normative 缺省 = 300s 只在这里定义一次；.env 显式设 1200（容器 2vCPU 冷启动
+# 实测预算，见 .env 检索侧段）。probe 与预热线都读这里，.env 没写该键时才用 300。
 RAG_INFINITY_WAIT = env_int_min("RAG_INFINITY_WAIT", 300, 1)
 
 
-# ── run-infinity / run-app：编排子命令（shell 编排的参数单点）──────────────────
-# 为什么有这两个命令：infinity 的启动参数（--model-id/--served-model-name 成对、--dtype
-# 推导、--no-model-warmup…）此前散在三处——start.sh _ensure_infinity 的 shell 拼装、
-# supervisord.conf 的百字长载荷、容器 _infinity_spec——改一处漏两处（audit A3 的
-# 部署断点原型）。现在 argv 唯一真相 = _infinity_spec；run-infinity 只做"看门狗(可选)
-# + exec"。app 同理：真服务单源 = cmd_serve（端口/地址/复用三态都在它里面）。
-#
-# --watch 的语义（看门狗，supervisord 专用）：端口已有健康实例（通常是 start.sh 或
-# 手起的外部服务）→ 不再重复 bind（必撞端口退出、FATAL 化），转成监听哨兵；实例消失
-# 退出 71 → supervisord 判 unexpected 重拉 → 重探端口 → 空闲则 exec 真服务接管。
-# 退出码约定（supervisord exitcodes=0 之外的都算 unexpected → 触发重启）：
-#   71 = 复用的外部实例消失（重拉后接管端口）；70 = 有健康服务但归属不明（fail-closed，
-#        retries 耗尽停在 FATAL 等人工——同 start.sh _die 的处置哲学）。
-
-def _endpoint_healthy(url, timeout=2.0):
-    """curl -fsS 同款严格健康判定：2xx/3xx 才算健康（urllib 对 4xx/5xx 抛 HTTPError）。
-
-    为什么不复用 _http_ready（4xx 也算就绪）：那是"依赖就绪门"的宽松口径（有应答即
-    算活着，宽容 5xx 重试）；看门狗的复用判定必须严格——对端配了鉴权/返回 404 的
-    "半成品服务"若被当成健康实例复用，真服务的接管就永远等不到。"""
-    import urllib.error
-    import urllib.request
-    try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
-            return 200 <= resp.status < 400
-    except (urllib.error.URLError, OSError, ValueError):
-        return False
-
-
-_INFINITY_HEALTH_PATHS = ("/health", "/v1/health")
-
-
-def _infinity_port_healthy(port):
-    """infinity 就绪健康（与 start.sh _infinity_ok 同一端点集）：/health 或 /v1/health 任一命中。"""
-    return any(_endpoint_healthy(f"http://127.0.0.1:{port}{path}") for path in _INFINITY_HEALTH_PATHS)
-
-
-def cmd_run_infinity(args):
-    """exec infinity_emb（参数单点 _infinity_spec）。--watch = 看门狗（见区块头注释）。
-
-    exec 而非 Popen：本进程身份直接变成 infinity_emb——supervisord 的信号直达真服务
-    （不隔一层 python 代理，stopasgroup 无孤儿面），start.sh pid 文件记录的也是真服务
-    的 pid（exec 不换 pid，存活判断照旧成立）。"""
-    port = (os.environ.get("RAG_INFINITY_PORT") or "8001").strip()
-    if args.watch and _infinity_port_healthy(port):
-        log(f"infinity 已在端口 {port} 健康运行：复用外部实例（本程序转为看门狗；"
-            "外部实例消失将退出并由 supervisord 重拉接管）")
-        while _infinity_port_healthy(port):
-            time.sleep(3)
-        log("复用的 infinity 不再健康，退出（退出码 71，交由 supervisord 重拉）")
-        return 71
-    root = os.path.dirname(os.path.abspath(__file__))
-    spec, err = _infinity_spec(root)
-    if err:
-        log(f"❌ run-infinity: {err}")
-        return 1
-    log(f"启动 infinity: {' '.join(spec)}")
-    os.execv(spec[0], spec)
-
-
-def cmd_run_app(args):
-    """exec 应用（真服务单源 = cmd_serve）。--watch = 三态看门狗（复用/归属不明/空闲）。
-
-    归属判定用 _streamlit_pids（按本文件绝对路径逐 pid 核对，比 conf 旧载荷里的裸
-    pgrep -f 严——同名 chatbot.py 的其他项目实例不会被误判"ours"）。空闲分支 exec
-    cmd_serve：端口占用/复用提示/占用归属三态逻辑不复制第二份。"""
-    aurl = f"http://127.0.0.1:{APP_PORT}/_stcore/health"
-    if args.watch and _endpoint_healthy(aurl):
-        if _streamlit_pids():
-            log(f"端口 {APP_PORT} 已有本项目 streamlit：复用（本程序转为看门狗；"
-                "实例消失将退出并由 supervisord 重拉接管）")
-            while _endpoint_healthy(aurl):
-                time.sleep(5)
-            log("复用的应用实例不再健康，退出（退出码 71，交由 supervisord 重拉）")
-            return 71
-        log(f"端口 {APP_PORT} 有健康服务但命令行证明不了是本项目 streamlit（start.sh 同款 fail-closed）："
-            "退出（退出码 70，startretries 耗尽后由人工处置）")
-        return 70
-    log(f"启动 Streamlit 应用（serve 单源，端口 {APP_PORT}）；infinity/qdrant 就绪由运行期闸门 fail-closed 兜底")
-    return cmd_serve(None)   # cmd_serve 末尾 execv 替换本进程；到不了 return
-
-
-# ── 启动期指纹自检（cmd_all 专用，只读）──────────────────────────────────────
+# ── 启动期指纹自检（probe 专用，只读）──────────────────────────────────────────
 def _startup_fingerprint_selfcheck(env):
     """把运行期指纹闸门的前提**提前**打到启动日志：索引里记的分块/词表指纹 vs 当前计算值。
 
@@ -6789,7 +8609,7 @@ def _startup_fingerprint_selfcheck(env):
 
     ★ 只读，绝不自动修复：启动期自动修复/复制 storage 都是**已否决方案** —— 那会把
       "数据与代码同源"偷换成"启动时猜一份"，问题被掩盖而不是被发现。不一致只打
-      ❌ [all] 行动话术交人工处理；异常只 warn，绝不因一次读取抖动拖垮容器      （"状态未知 ≠ 已知不一致"，与闸门的网络豁免同一口径）。
+      ❌ [probe] 行动话术交人工处理；异常只 warn，绝不因一次读取抖动拖垮容器      （"状态未知 ≠ 已知不一致"，与闸门的网络豁免同一口径）。
     """
     try:
         from qdrant_client import QdrantClient
@@ -6804,22 +8624,22 @@ def _startup_fingerprint_selfcheck(env):
             timeout=QDRANT_TIMEOUT,
         )
     except Exception as exc:
-        log(f"⚠️  [all] 启动期指纹自检：无法建立 Qdrant 客户端，跳过（不影响服务）: {type(exc).__name__}: {exc}")
+        log(f"⚠️  [probe] 启动期指纹自检：无法建立 Qdrant 客户端，跳过（不影响服务）: {type(exc).__name__}: {exc}")
         return
     try:
         coll = resolve_collection_name(client)
         try:
             if not client.collection_exists(coll):
-                log(f"⚠️  [all] 启动期指纹自检：集合 {coll} 不存在（尚未建库），跳过比对（不阻断启动）")
+                log(f"⚠️  [probe] 启动期指纹自检：集合 {coll} 不存在（尚未建库），跳过比对（不阻断启动）")
                 return
             pts, _ = client.scroll(
                 collection_name=coll, limit=1, with_payload=[CHUNK_FINGERPRINT_FIELD], with_vectors=False,
             )
         except Exception as exc:
-            log(f"⚠️  [all] 启动期指纹自检：读取集合 {coll} 失败，跳过（不阻断启动）: {type(exc).__name__}: {exc}")
+            log(f"⚠️  [probe] 启动期指纹自检：读取集合 {coll} 失败，跳过（不阻断启动）: {type(exc).__name__}: {exc}")
             return
         if not pts:
-            log(f"⚠️  [all] 启动期指纹自检：集合 {coll} 为空（尚未入库），跳过指纹比对（不阻断启动）")
+            log(f"⚠️  [probe] 启动期指纹自检：集合 {coll} 为空（尚未入库），跳过指纹比对（不阻断启动）")
             return
         # 分块指纹抽首点成立：一个集合只由一次 index 写成（新集合 + 原子切别名），集合内恒一。
         index_fp = (pts[0].payload or {}).get(CHUNK_FINGERPRINT_FIELD)
@@ -6827,12 +8647,12 @@ def _startup_fingerprint_selfcheck(env):
             current_fp = _chunking_fingerprint(_sources_fingerprint(_document_paths()))
         except Exception as exc:
             current_fp = None
-            log(f"⚠️  [all] 启动期指纹自检：无法计算当前切分指纹，跳过分块比对（不阻断启动）: {type(exc).__name__}: {exc}")
+            log(f"⚠️  [probe] 启动期指纹自检：无法计算当前切分指纹，跳过分块比对（不阻断启动）: {type(exc).__name__}: {exc}")
         if current_fp is not None:
             # 行格式与 _check_chunk_freshness 的闸门日志**逐字同款**：ms_release.sh 用它轮询。
             log(f"🔧 分块指纹: 索引={index_fp} / 当前={current_fp}（一致才放行检索）")
             if index_fp != current_fp:
-                log("❌ [all] 分块指纹不一致：索引由另一份分块产物建成，检索闸门会 fail-closed 拒绝检索。"
+                log("❌ [probe] 分块指纹不一致：索引由另一份分块产物建成，检索闸门会 fail-closed 拒绝检索。"
                     "处置：在有同一份语料/模型的环境重跑 python chatbot.py process && python chatbot.py index，"
                     "重建产物后重新发布（禁止容器内自动修复）。")
         # 词表指纹不抽首点：sparse 逐页原地更新，中断/跳页会留"已更新前缀 + 旧指纹后缀"，
@@ -6841,10 +8661,10 @@ def _startup_fingerprint_selfcheck(env):
             lex_ids = _distinct_lexicon_ids(client, coll)
             current_lex = lexicon_fingerprint(client)
         except Exception as exc:
-            log(f"⚠️  [all] 启动期指纹自检：词表指纹读取失败，跳过（不阻断启动）: {type(exc).__name__}: {exc}")
+            log(f"⚠️  [probe] 启动期指纹自检：词表指纹读取失败，跳过（不阻断启动）: {type(exc).__name__}: {exc}")
             return
         if not lex_ids:
-            log(f"⚠️  [all] 启动期指纹自检：集合 {coll} 内没有词表指纹（空集合/旧索引），跳过词表比对")
+            log(f"⚠️  [probe] 启动期指纹自检：集合 {coll} 内没有词表指纹（空集合/旧索引），跳过词表比对")
             return
         # 精度链自检（2026-11-01）：清单精度 = 查询侧将要使用的 dtype。构建期预检已保证同一
         # 台机器上两者一致；这里覆盖"构建机 ≠ 运行机"的部署场景，发布日志里能直接看到结论。
@@ -6862,23 +8682,23 @@ def _startup_fingerprint_selfcheck(env):
             if _idx_prec:
                 log(f"🧪 精度链: 索引={_idx_prec} / 查询={_query_prec}（backend={EMBED_BACKEND}/{RERANK_BACKEND}, dtype={_query_dtype}）")
                 if _idx_prec != _query_prec:
-                    log(f"❌ [all] 精度链不一致：索引={_idx_prec} 而查询={_query_prec}；"
+                    log(f"❌ [probe] 精度链不一致：索引={_idx_prec} 而查询={_query_prec}；"
                         "构建与运行不在同一预算档。处置：用目标机器的内存预算档重跑 index，"
                         "或显式 RAG_INFINITY_DTYPE 对齐后重新发布（禁止容器内自动修复）。")
         except Exception as exc:
-            log(f"⚠️  [all] 精度链自检异常（不影响服务）: {type(exc).__name__}: {exc}")
+            log(f"⚠️  [probe] 精度链自检异常（不影响服务）: {type(exc).__name__}: {exc}")
         if len(lex_ids) > 1:
             log(f"🧮 词表指纹: 索引=混合{json.dumps(dict(lex_ids), ensure_ascii=False)} / 当前={current_lex}")
-            log("❌ [all] 集合内词表指纹混合（sparse 中断/跳页残留：已更新前缀 + 旧后缀，新旧稀疏向量正混同参与融合）。"
+            log("❌ [probe] 集合内词表指纹混合（sparse 中断/跳页残留：已更新前缀 + 旧后缀，新旧稀疏向量正混同参与融合）。"
                 "处置：重跑 python chatbot.py sparse（或重建 index）后重新发布（禁止容器内自动修复）。")
             return
         index_lex = lex_ids[0][0]
         log(f"🧮 词表指纹: 索引={index_lex} / 当前={current_lex}")
         if index_lex != current_lex:
-            log("❌ [all] 词表指纹与索引不一致：稀疏通道词空间错配，召回会静默下降。"
+            log("❌ [probe] 词表指纹与索引不一致：稀疏通道词空间错配，召回会静默下降。"
                 "处置：重跑 python chatbot.py sparse 对齐后重新发布（禁止容器内自动修复）。")
     except Exception as exc:
-        log(f"⚠️  [all] 启动期指纹自检异常（不影响服务）: {type(exc).__name__}: {exc}")
+        log(f"⚠️  [probe] 启动期指纹自检异常（不影响服务）: {type(exc).__name__}: {exc}")
     finally:
         try:
             client.close()
@@ -6886,267 +8706,216 @@ def _startup_fingerprint_selfcheck(env):
             pass
 
 
-def cmd_all(args=None):
-    """单容器入口（ModelScope）：Qdrant + Ollama + Streamlit（+http 后端时的 infinity），
-    带健康等待与自愈。
+# ── probe：supervisord 的一次性启动探针（2026-11-22 服务消除 S2/S7/S8/S10 的落点）──
+# 进程生命周期全部交 supervisord（supervisord.conf 是唯一编排面：program + autorestart；
+# cmd_all / run-* 已删除）。原 cmd_all 的"启动胶水"收敛为这条探针 —— 它不监督任何人，
+# 跑完即退出：
+#   qdrant/ollama 有界就绪 → 模型文件存在检查（运行时不再下载，S8）→ ollama manifest
+#   缺才从本地 GGUF 补建（ollama create 是本地字节复制，非下载）→ Kùzu 图必选检查
+#   （原 cmd_serve 启动门禁语义）→ 启动期指纹自检（tools/ms_release.sh 轮询
+#   "🔧 分块指纹" 行做发布验收，必须在 infinity 冷加载等待**之前**打出）→
+#   infinity 就绪探测（http 后端；一次请求 + 组件级重试，失败 fail-closed）→ 驻留预热（2026-11-01 教训：
+#   boot 期预热不等访客，访客首问不背冷加载）。
+# 失败处置继承 cmd_all 的退役语义：打 ❌ [probe] 行后 return 1；conf 载荷看到非 0 会给
+# supervisord 发 SIGTERM → 编排整体退出 → 容器退出交平台重启。探针连 import 都没起来的
+# 极端情况由载荷里的 bash 兜住（python 退出码非 0 一样杀 supervisord）。
+def _probe_http_ready(name, url, budget):
+    """HTTP 就绪探测：**一次调用 + 组件级重试**（有应答即算活着）。
 
-    本地原生请用 start.sh；容器里没有 shell/entrypoint，由本命令直接 exec 子进程。
-    功能/配置/模型与本地同源：都读同一份 .env；检索/生成权重已随镜像烤入
-    （fetchmodels stage），启动期 _ensure_runtime_models 校验+落位，缺了才兜底下载。
-    http 后端（2026-10-30 起 .env=http/http）下 infinity 由这里编排：镜像应用层
-    pip 装 infinity-emb[torch,server]==0.0.76（base 重层没带；bge-m3 还共用 base 烤入
-    层，需 1_Pooling 池化元文件，由 Dockerfile 应用层补 COPY——2026-10-31 实证缺
-    该文件时 ST 引擎把路径当 HF repo id，rc=3 启动即崩）。cage 终验又钉出第三暴雷：
-    EngineArgs.bettertransformer 默认 True，acceleration.py:46 解引用 OptimumCompat
-    BetterTransformerManager——该符号属 optimum 可选 extra（不在 [torch,server]），
-    容器缺 optimum → NameError rc=3 启动即崩 + 30s 循环，Dockerfile 补 optimum==1.22.0
-    治本。app 在依赖就绪后立即
-    放量（平台健康探测打 7860，不能押在冷加载后）；infinity 就绪由后台线程两段式
-    探测（/health→embeddings+rerank 真打一发，≤RAG_INFINITY_WAIT），未就绪
-    fail-closed 退出容器交平台重启。
+    旧实现是 while + sleep(1) 自旋到 deadline（自写轮询）。现在端口未起由 urllib3.Retry
+    的 connect 重试兜底、5xx 由 status 重试兜底、等待由 read 超时兜底——本函数没有循环。
+    2xx/3xx/4xx 都算活着（4xx = 服务在应答；鉴权/404 不该被误判未就绪）。
     """
-    import signal
-    import subprocess
-    import threading
-    import time
+    read_to = max(5.0, min(float(budget), 60.0))
+    session = _retry_session(budget)
+    try:
+        code = session.get(url, timeout=(3.0, read_to)).status_code
+    except Exception as exc:
+        code = type(exc).__name__
+    if isinstance(code, int) and 200 <= code < 500:
+        log(f"[probe] {name} 就绪: {url}")
+        return True
+    log(f"⚠️  [probe] {name} 未就绪: {url}（{code}）")
+    return False
 
+
+def _probe_ollama_served(env, timeout=5.0):
+    """GET /api/tags 里有 MODEL 就算"生成模型可用"——容器与本地同一判据（不再靠目录推断）。"""
+    import urllib.request
+    try:
+        base = ((env.get("OLLAMA_BASE_URL") or OLLAMA_BASE_URL) or "http://127.0.0.1:11434").rstrip("/")
+        with urllib.request.urlopen(f"{base}/api/tags", timeout=timeout) as resp:
+            models = json.load(resp).get("models") or []
+        want = (env.get("MODEL") or MODEL).strip()
+        names = {(m.get("name") or "").strip() for m in models}
+        return want in names or f"{want}:latest" in names
+    except Exception:
+        return False
+
+
+def _probe_place_gguf(env):
+    """把 >100MB 的 GGUF 以 symlink 挂进 Ollama blob 库（不复制字节），返回其路径或 None。
+
+    只覆盖原 _ensure_runtime_models 的"落位"子集：容器冷启动常见形态是"GGUF 在、
+    manifest 没在"（OLLAMA_MODELS 是持久盘）。下载/兜底/组级校验已整体删除——
+    S8/S12：运行时只做文件存在检查，权重供给归构建期（tools/fetch_models.sh 与 base 烤入）。
+    """
+    import glob as _glob
+    root = os.path.dirname(os.path.abspath(__file__))
+    models_dir = (env.get("OLLAMA_MODELS") or "").strip() or os.path.join(root, "ollama_models")
+    big = None
+    for d in (os.path.join(root, "_gguf"), os.path.join(root, "ollama_models"),
+              "/mnt/workspace/models/_gguf", models_dir):
+        if not d or not os.path.isdir(d):
+            continue
+        hits = [p for p in sorted(_glob.glob(os.path.join(d, "*.gguf")))
+                if os.path.exists(p) and os.path.getsize(p) > 100_000_000]
+        if hits:
+            big = hits[0]
+            break
+    if big is None:
+        return None
+    if os.path.abspath(os.path.dirname(big)) == os.path.abspath(models_dir):
+        return big   # 已在 blob 库里（烤镜像态），不建自指 symlink
+    link = os.path.join(models_dir, os.path.basename(big))
+    try:
+        if os.path.islink(link):
+            if os.path.realpath(link) == os.path.realpath(big):
+                return link
+            os.unlink(link)
+        os.makedirs(models_dir, exist_ok=True)
+        os.symlink(os.path.abspath(big), link)
+        log(f"[probe] GGUF 落位: {os.path.relpath(link, root)} → {os.path.abspath(big)}")
+        return link
+    except OSError as exc:
+        # 建不了（只读盘面等）：返回原路径试 create —— ollama create 的 FROM 用绝对路径，
+        # 不依赖 symlink 也成立（blob 拷贝由服务端完成）。
+        log(f"⚠️  [probe] GGUF symlink 不可建（{type(exc).__name__}: {exc}），按原路径尝试 create")
+        return os.path.abspath(big)
+
+
+def _warm_resident_model(env=None):
+    """编排层自醒驻留探针（2026-11-1 新增；2026-11-22 起由 probe 在 boot 期同步调用）：
+    boot 期把生成模型按**回合链同参**驻留进 llama-server，不依赖访客——本体实证：预热链
+    挂在 Streamlit 脚本触发上，无人访问时 get_engine() 不执行 → 预热线不启动 → llama 零
+    装载，访客首问必背冷加载。端点/payload/参数与 app 侧 _warm 生成探针逐字同源（/api/chat
+    + num_ctx=model_context_window() 同一进程内缓存）：访客稍后到达时 app 探针 load 参数
+    相同 → 不触发第二次装载（Ollama 仅在 load 参数不同时整模重载，双装载死因正是探针线
+    不带 num_ctx）。失败/超时只 warn：回合冷加载兜底，不是正确性闸门。读超时 240s：
+    32K 装载 2vCPU 实测 ~15-20s，10 倍余量。
+    """
+    import requests as _rq
+    env = os.environ if env is None else env
+    base = ((env.get("OLLAMA_BASE_URL") or OLLAMA_BASE_URL) or "http://127.0.0.1:11434").rstrip("/")
+    # 旧实现在这里 while + sleep(1) 轮询 /api/version 60s。现在**不轮询**：直接把
+    # chat 请求发出去，端口没起由 _retry_session 的组件级连接重试兜底，读超时 240s
+    # 兜住装载期；失败只 warn（回合冷加载兜底，不是正确性闸门）。
+    try:
+        window = int(model_context_window())
+    except Exception as exc:
+        log(f"⚠️  [probe] 驻留探针跳过：窗口派生失败 {type(exc).__name__}: {exc}")
+        return
+    _t0 = time.time()
+    try:
+        r = _rq.post(
+            f"{base}/api/chat",
+            json={"model": env.get("MODEL") or MODEL,
+                  "messages": [{"role": "user", "content": ""}],
+                  "stream": False, "think": False,
+                  "options": {"num_predict": 8, "temperature": TEMPERATURE,
+                              "num_ctx": window}},
+            timeout=(10, 240),
+        )
+    except Exception as exc:
+        log(f"⚠️  [probe] 驻留探针异常 {type(exc).__name__}: {exc}（不阻断，回合冷加载兜底）")
+        return
+    if r.status_code == 200:
+        log(f"[probe] 生成模型已驻留（探针 {time.time() - _t0:.1f}s，num_ctx={window}）——访客首问不背冷加载")
+    else:
+        log(f"⚠️  [probe] 驻留探针 HTTP {r.status_code}（不阻断，回合冷加载兜底）")
+
+
+def cmd_probe(args=None):
+    """一次性启动探针（见区块头注释）：全部通过 return 0；任一失败打 ❌ [probe] 后 return 1。
+
+    conf 载荷把非 0 退出码翻译成"给 supervisord 发 SIGTERM"——继承 cmd_all 的
+    "依赖不可用就退役容器交平台重启"语义，只是发起者从 Python 主循环换成了探针+编排。
+    """
+    if args is None:
+        args = _build_parser().parse_args(["probe"])
     root = os.path.dirname(os.path.abspath(__file__))
     env = os.environ.copy()
-    port = env.get("RAG_HTTP_PORT", "7860")
-    qdrant_bin = env.get("QDRANT_BIN", "/usr/local/bin/qdrant")
-    ollama_bin = env.get("OLLAMA_BIN", "/usr/local/bin/ollama")
-    env.setdefault("QDRANT__SERVICE__HOST", "127.0.0.1")
-    env.setdefault("QDRANT__STORAGE__STORAGE_PATH", os.path.join(root, "storage"))
-    # Ollama blob 库跟权重一起放持久盘：ollama create 只在冷启动做一次（1.5G 拷贝），
-    # 容器重启后 manifest 直接命中、零拷贝启动；无持久盘退化回镜像内目录。
-    if os.path.isdir("/mnt/workspace"):
-        env.setdefault("OLLAMA_MODELS", "/mnt/workspace/ollama_models")
+    # 本地（OLLAMA_MODELS 常未设，生成模型在桌面版 Ollama 自己的库）也要给落位/manifest
+    # 检查一个确定的目录；容器里 Dockerfile ENV 已设 /mnt/workspace/ollama_models，不动它。
     env.setdefault("OLLAMA_MODELS", os.path.join(root, "ollama_models"))
-    env.setdefault("QDRANT_HOST", "127.0.0.1")
-    env.setdefault("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
-    # 2026-11-1 反思实证：容器不是常驻进程，是 FC 实例每 1800s 被平台击杀一次
-    # （运行日志 "Function timed out after 1800 seconds"）。Ollama 默认 keep_alive=5m
-    # 与用户回合间隔（>5min）不匹配 → 四回合四份 llama-server 冷加载。三个驻留旋钮：
-    #   KEEP_ALIVE=-1       模型在本周期内不卸载（FC 击杀即自然回收，无泄漏面）
-    #   NUM_PARALLEL=1      KV 预留单份（32K 窗口约省 ~2G，且 llama-server 装载更快）
-    #   MAX_LOADED_MODELS=1 单模型驻留，防并行堆叠削内存
-    env.setdefault("OLLAMA_KEEP_ALIVE", "-1")
-    env.setdefault("OLLAMA_NUM_PARALLEL", "1")
-    env.setdefault("OLLAMA_MAX_LOADED_MODELS", "1")
-    # 启动期装载：权重主路径=烤镜像层（Running 即用），这里只做校验+落位；
-    # 镜像层/持久盘双缺失时才触发 fetch-models 兜底。失败了退出容器交平台重启，
-    # 已下载字节留盘续传；就绪后 OLLAMA_MODELS 里 manifest/gguf 至少其一，下方
-    # _ensure_ollama_model 校验不会放行空目录。
-    if not _ensure_runtime_models(env, root):
-        log("❌ [all] 启动期模型装载失败，容器退出（平台重启后自动重试）")
-        return 1
-
-    specs = {
-        "qdrant": [qdrant_bin, "--config-path", os.path.join(root, "qdrant_config", "config.yaml")],
-        "ollama": [ollama_bin, "serve"],
-        "app": [
-            sys.executable, "-m", "streamlit", "run", os.path.join(root, "chatbot.py"),
-            "--server.address", "0.0.0.0", "--server.port", port, "--server.headless", "true",
-        ],
-    }
-    # http 后端（2026-10-30 起）→ 第 4 个进程：infinity（spec 构不巧 fail-closed 退出）。
-    inf_spec, inf_err = _infinity_spec(root)
-    if inf_err:
-        log(f"❌ [all] {inf_err}")
-        return 1
-    if inf_spec:
-        specs["infinity"] = inf_spec
-    for name in ("qdrant", "ollama"):
-        if not os.path.exists(specs[name][0]):
-            log(f"❌ [all] 缺少 {name} 可执行文件: {specs[name][0]}")
-            return 1
-
-    children: dict = {}
-    stopping = {"value": False}
-
-    def spawn(name):
-        log(f"[all] 启动 {name}: {' '.join(specs[name])}")
-        children[name] = subprocess.Popen(specs[name], cwd=root, env=env)
-
-    def stop(_signum, _frame):
-        stopping["value"] = True
-
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGINT, stop)
-
-    def _sleep_splittable(total):
-        # 信号 handler 只置标志，PEP 475 之后 time.sleep 会把剩余时长**睡完** —— 停止信号
-        # 落进重启退避的 time.sleep(delay)（最长 30s）时，主循环迟迟不响应，容器 GRACE 期
-        # 内 terminate 都没发出就 SIGKILL（qdrant WAL/flush 风险）。切短步长轮询标志。
-        _end = time.time() + total
-        while time.time() < _end and not stopping["value"]:
-            time.sleep(min(0.5, max(0.0, _end - time.time())))
-
+    # 1) Qdrant：冷载入预算 RAG_QDRANT_WAIT（缺省 300s —— "新数据层首启 + 2vCPU" 实证值）。
     try:
-        spawn("qdrant")
-        spawn("ollama")
-        if "infinity" in specs:
-            # 早于 qdrant/ollama 的健康等待 spawn：torch 冷加载是启动最慢项，与它们并行。
-            spawn("infinity")
-        # ⚠️ 平台部署健康探测直接打 7860：app **在依赖就绪前就 spawn**（2026-10-31
-        # 远程 DeployFailed 后的加固）。数据层随应用层入镜像后，qdrant 首启要载入新 collection，
-        # 2vCPU 冷载入可能远超旧的 120s；若等它就绪再起 app，7860 窗口会被拖到平台探测
-        # 之外（历史 23:53 场 DeployFailed 同型）。app 监听只需要端口，检索侧由运行期指纹
-        # 闸门与 qdrant/ollama 就绪门共同兜底：就绪门失败仍会退役容器。
-        spawn("app")
-    except OSError as exc:
-        log(f"❌ [all] 子进程启动失败: {type(exc).__name__}: {exc}")
-        return 1
-
-    # qdrant 冷载入预算：RAG_QDRANT_WAIT（默认 300s，旧值 120s 在"新数据层首启 + 2vCPU"
-    # 场景被实证不够）。超时仍失败 → 退役容器；进程提前退出则立刻归因（见 _wait_http_ready）。
-    try:
-        _qd_wait = max(30, int((env.get("RAG_QDRANT_WAIT") or "300").strip() or "300"))
+        qd_wait = max(30.0, float((env.get("RAG_QDRANT_WAIT") or "300").strip() or "300"))
     except ValueError:
-        _qd_wait = 300
-    qdrant_ok = _wait_http_ready("qdrant", "http://127.0.0.1:6333/healthz", _qd_wait, proc=children.get("qdrant"))
-    ollama_ok = _wait_http_ready("ollama", "http://127.0.0.1:11434/api/version", 120, proc=children.get("ollama"))
-    if not (qdrant_ok and ollama_ok):
-        for process in children.values():
-            process.terminate()
-        log("❌ [all] 依赖未就绪，容器退出（交由平台重启）")
+        qd_wait = 300.0
+    if not _probe_http_ready("qdrant", "http://127.0.0.1:6333/healthz", qd_wait):
+        log("❌ [probe] Qdrant 未就绪（容器将退出交平台重启；冷载入预算可调 RAG_QDRANT_WAIT）")
         return 1
-
-    if not _ensure_ollama_model(env, ollama_bin):
-        for process in children.values():
-            process.terminate()
-        log("❌ [all] Ollama 模型不可用，容器退出")
+    # 2) Ollama 服务面。
+    if not _probe_http_ready("ollama", "http://127.0.0.1:11434/api/version", 120.0):
+        log("❌ [probe] Ollama 未就绪（容器将退出交平台重启）")
         return 1
-
-    # 启动期指纹自检（只读、后台守护线程）：app 已 spawn（不拖慢 7860 首听），把检索闸门
-    # 那条 "🔧 分块指纹" 提前写进运行日志，供发布验收轮询；不一致只打 ❌ 不修数据、不退出
-    # 容器（启动期自动修复/复制 storage 是已否决方案）。异常只 warn，不变成新的故障源。
-    threading.Thread(
-        target=_startup_fingerprint_selfcheck, args=(env,), name="fingerprint-selfcheck", daemon=True,
-    ).start()
-
-    def _warm_resident_model():
-        """编排层自醒驻留探针（2026-11-1 新增）：boot 期把生成模型按**回合链同参**
-        驻留进 llama-server，不依赖访客——本周期实证：预热链挂在 Streamlit 脚本
-        触发上，无人访问时 get_engine() 不执行 → 预热线不启动 → llama 零装载（GIN
-        /llama 行全 0），访客首问必背冷加载。死循环结构：预热等访客触发、访客首问
-        等预热。端点/payload/参数与 app 侧 _warm 生成探针逐字同源（/api/chat +
-        num_ctx=model_context_window() 同一进程内缓存）：访客稍后到达时 app 探针
-        load 参数相同 → 不触发第二次装载（Ollama 仅在 load 参数不同时整模重载，
-        双装载死因正是探针线不带 num_ctx）。失败/超时只 warn：回合冷加载兜底，
-        不是正确性闸门。读超时 240s：32K 装载 2vCPU 实测 ~15-20s，10 倍余量。
-        """
-        import requests as _rq
-        base = ((env.get("OLLAMA_BASE_URL") or OLLAMA_BASE_URL) or "http://127.0.0.1:11434").rstrip("/")
-        deadline = time.time() + 60
-        while time.time() < deadline:
-            try:
-                if _rq.get(f"{base}/api/version", timeout=3).status_code == 200:
-                    break
-            except Exception:
-                time.sleep(1)
-        else:
-            log("⚠️  [all] 驻留探针跳过：ollama 60s 未就绪（回合冷加载兜底）")
-            return
-        try:
-            window = int(model_context_window())
-        except Exception as exc:
-            log(f"⚠️  [all] 驻留探针跳过：窗口派生失败 {type(exc).__name__}: {exc}")
-            return
-        _t0 = time.time()
-        try:
-            r = _rq.post(
-                f"{base}/api/chat",
-                json={"model": env.get("MODEL") or MODEL,
-                      "messages": [{"role": "user", "content": ""}],
-                      "stream": False, "think": False,
-                      "options": {"num_predict": 8, "temperature": TEMPERATURE,
-                                  "num_ctx": window}},
-                timeout=(10, 240),
-            )
-        except Exception as exc:
-            log(f"⚠️  [all] 驻留探针异常 {type(exc).__name__}: {exc}（不阻断，回合冷加载兜底）")
-            return
-        if r.status_code == 200:
-            log(f"[all] 生成模型已驻留（探针 {time.time() - _t0:.1f}s，num_ctx={window}）——访客首问不背冷加载")
-        else:
-            log(f"⚠️  [all] 驻留探针 HTTP {r.status_code}（不阻断，回合冷加载兜底）")
-
-    if "infinity" in specs:
-        import threading
-        _inf = specs["infinity"]
-        _inf_port = _inf[_inf.index("--port") + 1]
-        # 预算单点 = RAG_INFINITY_WAIT 常量（env_int_min 定义，缺省 300、下限 1）。
-        # 旧三处兜底（此处 "900"、预热线 900-cap300、start.sh 300）收敛为同一答案——
-        # "没配"必须有唯一缺省，否则三个编排面在同一台机器上有三种等待预算。
-        _inf_budget = float(RAG_INFINITY_WAIT)
-        _embed_name = env.get("RAG_EMBED_MODEL_NAME") or EMBED_MODEL_NAME
-        _rerank_name = env.get("RAG_RERANK_MODEL_NAME") or RERANK_MODEL_NAME
-
-        def _watch_infinity():
-            ok, elapsed, detail = _wait_infinity_ready(_inf_port, _embed_name, _rerank_name, _inf_budget)
-            if ok:
-                log(f"[all] infinity 就绪: embeddings/rerank 探测通过（冷加载 {elapsed:.0f}s）")
-                # 2vCPU 串行：编排层驻留探针排在 infinity 冷加载之后，不与检索抢核；
-                # http 后端下此线程是唯一的 boot 期自醒点（不依赖访客）。
-                _warm_resident_model()
-                return
-            # fail-loud：检索服务判定不可用就退役整个容器（app 可能已通过平台探测，
-            # 靠日志 ❌ 行说话）；平台重启容器重试——错误能在两次重启间被看到。
-            log(f"❌ [all] infinity 未就绪（{elapsed:.0f}s，{detail}；冷加载可调 RAG_INFINITY_WAIT），"
-                f"容器退出（交由平台重启）")
-            for process in list(children.values()):
-                try:
-                    process.terminate()
-                except Exception:
-                    pass
-            for process in list(children.values()):
-                try:
-                    process.wait(timeout=5)
-                except Exception:
-                    pass
-            os._exit(1)
-
-        threading.Thread(target=_watch_infinity, name="infinity-watch", daemon=True).start()
-    else:
-        # torch 后端无 infinity 冷加载竞争：驻留探针独立线程起（同样不依赖访客）。
-        threading.Thread(target=_warm_resident_model, name="ollama-warm", daemon=True).start()
-
-    restarts: dict = {}
-    while not stopping["value"]:
-        for name, process in list(children.items()):
-            code = process.poll()
-            if code is not None:
-                attempt = restarts.get(name, 0) + 1
-                restarts[name] = attempt
-                delay = min(30, 2 ** min(attempt, 5))
-                log(f"⚠️  [all] {name} 退出（code={code}），{delay}s 后就地重启")
-                _sleep_splittable(delay)
-                try:
-                    spawn(name)
-                except OSError as exc:
-                    log(f"❌ [all] {name} 重启失败: {type(exc).__name__}: {exc}")
-                    stopping["value"] = True
-                    break
-        _sleep_splittable(2)
-
-    log("[all] 收到停止信号，终止子进程")
-    for process in children.values():
-        process.terminate()
-    for process in children.values():
-        try:
-            process.wait(timeout=10)
-        except Exception:
-            process.kill()
+    # 3) 模型文件存在检查（http 后端才需要；S8：运行时只做存在检查，缺失不再下载）。
+    if EMBED_BACKEND == "http" or RERANK_BACKEND == "http":
+        for var in ("RAG_EMBED_MODEL_PATH", "RAG_RERANK_MODEL_PATH"):
+            rel = (env.get(var) or "").strip()
+            target = os.path.abspath(os.path.join(root, rel)) if rel else "<未配置>"
+            if not rel or not os.path.isdir(target):
+                log(f"❌ [probe] 缺少模型目录 {var}={rel or '<未配置>'} → {target}"
+                    "（权重随镜像烤入/构建期 tools/fetch_models.sh 供给；运行时不再兜底下载）")
+                return 1
+    # 4) 生成模型可用性：/api/tags 有 MODEL 才算；缺 manifest 时从本地 GGUF ollama create 补建。
+    if not _probe_ollama_served(env):
+        _probe_place_gguf(env)
+        ollama_bin = (env.get("OLLAMA_BIN") or "").strip() or "ollama"
+        if not _ensure_ollama_model(env, ollama_bin) or not _probe_ollama_served(env):
+            log(f"❌ [probe] Ollama 模型 {env.get('MODEL') or MODEL} 不可用且无法本地补建"
+                "（/api/tags 无此模型、也没有可 create 的 GGUF；请先 ollama pull 或构建期 tools/fetch_models.sh）")
+            return 1
+        log(f"[probe] Ollama 模型已本地补建: {env.get('MODEL') or MODEL}")
+    # 5) Kùzu 图必选（fail-closed）：原 cmd_serve 启动门禁语义移到探针（app 不再背门禁，
+    #    启动顺序上探针先于无穷就绪等待，图缺失在 boot 期即退役容器）。
+    try:
+        _gb = _graph_backend()
+        log(f"[probe] Kùzu 图库: {_gb.stats_line()}")
+    except GraphUnavailableError as exc:
+        log(f"❌ [probe] Kùzu 图库不可用：{exc}（容器将退出交平台重启）")
+        return 1
+    # 6) 启动期指纹自检（同步）：ms_release.sh 的 300s 验收窗口只等这一行，必须在
+    #    下面的 infinity 冷加载等待（.env 预算 1200s）之前打出。
+    _startup_fingerprint_selfcheck(env)
+    # 7) http 后端：infinity 就绪探测（一次请求，等待由 RAG_INFINITY_WAIT 折算的超时承担）。
+    if EMBED_BACKEND == "http" or RERANK_BACKEND == "http":
+        port = (env.get("RAG_INFINITY_PORT") or "8001").strip()
+        ok, elapsed, detail = _probe_infinity(
+            port,
+            (env.get("RAG_EMBED_MODEL_NAME") or EMBED_MODEL_NAME),
+            (env.get("RAG_RERANK_MODEL_NAME") or RERANK_MODEL_NAME),
+            float(RAG_INFINITY_WAIT),
+        )
+        if not ok:
+            log(f"❌ [probe] infinity 未就绪（{elapsed:.0f}s，{detail}；冷加载预算可调 RAG_INFINITY_WAIT）"
+                "—— 容器将退出交平台重启")
+            return 1
+        log(f"[probe] infinity 就绪: embeddings/rerank 探测通过（冷加载 {elapsed:.0f}s）")
+    # 8) 驻留预热（无论后端）：2vCPU 串行纪律 —— 排在 infinity 就绪之后，不与检索抢核。
+    _warm_resident_model(env)
+    log("[probe] 启动探针通过：qdrant/ollama/模型/图/指纹/infinity/预热 全部就绪")
     return 0
 
 
 # ── 交互入口：Streamlit 主界面 ──
+# 对话显示完全用默认主题：st.chat_message 的默认头像/气泡/间距，不做任何自定义。
 def _render_stored_message(msg):
     """历史消息渲染：思维链与正文同栏输出、不做任何区分（只有 RAG_THINK 开启时才会入历史）。"""
     import streamlit as st
-    with st.chat_message(msg["role"]):
-        text = msg.get("thinking", "") + msg.get("content", "")
+    text = msg.get("thinking", "") + msg.get("content", "")
+    with st.chat_message(msg.get("role") or "assistant"):
         if text.strip():
             st.markdown(text)
         elif msg.get("error"):
@@ -7203,7 +8972,7 @@ def _gen_failure_hint(gen_error):
     return None
 
 
-def _stream_reply(events):
+def _stream_reply(events, status=None):
     """流式渲染本轮答案：生成失败与 num_predict 截断必须可见（静默失效违背项目不变量）。
     返回 (thinking, answer, gen_error, done)；done 为空即生成未正常结束（与入历史判据一致）。
     思维链与正文共用同一个输出栏、按到达顺序原样追加——无折叠区、无分开的占位、无任何区分。
@@ -7213,14 +8982,46 @@ def _stream_reply(events):
     抢 CPU。旧节流常数与"流末 force 对齐防尾块丢"那步随追加式语义整体消失：write_stream
     自持元素、流尽自动终态，不存在"尾块丢失"状态点；错误仍走独立元素（st.error），与已
     流出的正文并存。
+
+    status（可选，st.status 句柄，2026-11-22）：首块之前是服务端 prefill（本机 8G 档
+    10~30s，且 Ollama 在 prefill 期间**不吐任何事件**），这段静默期以前在页面上就是
+    "什么都没发生"。传进来就把状态条改到"等首字"，首个块一到立刻切终态——**先 next()
+    取首块再 chain 接回流**，否则首块会被预取丢掉。首字延迟（从检索结束算起）直接写进
+    状态行：台账里 ttft 是同一段墙钟，但只有这里能让用户看见。
     """
+    import itertools
     import streamlit as st
     ledger = {"thinking": [], "answer": [], "error": [], "done": {}}
-    st.write_stream(_stream_chunks(events, ledger))
+    stream = _stream_chunks(events, ledger)
+    if status is not None:
+        status.update(label="✍️ 检索完成，模型正在预填充（首字前无正文属正常）…")
+    _t_first = time.perf_counter()
+    first = next(stream, None)
+    _ttft = time.perf_counter() - _t_first
+    if status is not None:
+        if first is None:
+            status.update(label="⚠️ 未收到任何输出", state="error", expanded=False)
+        else:
+            status.update(label=f"✍️ 首字 {_ttft:.1f}s，输出中…")
+    try:
+        st.write_stream(stream if first is None else itertools.chain((first,), stream))
+    except BaseException:
+        # 用户点 Stop（ScriptControlException）或主动重跑：这是 Streamlit 的控制通道，
+        # 必须原样上抛。状态条尽力改成终态——停止过程中再发 st 调用可能再抛同一种
+        # 控制异常，故用 suppress 兜住**二次**控制异常（不是业务错误），随后 re-raise。
+        if status is not None:
+            with contextlib.suppress(BaseException):
+                status.update(label="⏹ 已停止（用户中止）", state="complete", expanded=False)
+        raise
     thinking = "".join(ledger["thinking"])
     answer = "".join(ledger["answer"])
     gen_error = "".join(ledger["error"])
     done = ledger["done"]
+    if status is not None:
+        if gen_error:
+            status.update(label=f"⚠️ 生成中断（首字 {_ttft:.1f}s）：{gen_error[:60]}", state="error", expanded=False)
+        elif done:
+            status.update(label=f"✅ 首字 {_ttft:.1f}s · 输出 {len(answer)} 字 · 完成", state="complete", expanded=False)
     # 用户点 Stop ＝ 本轮什么都没发生：不补任何提示、不留任何收尾元素，直接返回。
     # 已流出的正文保留（那是自己叫停的现场）；"空答警告"也不该出现 —— 它不是生成失败。
     if not gen_error and not done:
@@ -7289,9 +9090,8 @@ def _run_assistant_turn(engine, prompt, history):
     events = None
     try:
         events = run_turn(engine, prompt, history, top_k=TOP_K)
-        # 首事件恒为 retrieval，必须消费掉（_stream_reply 的事件契约，_stream_chunks 执法），
-        # 且消费时显式断言非契约形态（first_retrieval）：最简前端暂不展示本轮资料清单，
-        # 编号对照能力给 API 侧。
+        # 首事件恒为 retrieval，必须消费掉（_stream_reply 的事件契约，_stream_chunks 执法）。
+        # 最简前端：不建状态栏、不展示资料清单，页面上只出现本轮输入与流式输出。
         first_retrieval(events)
         thinking, answer, gen_error, done = _stream_reply(events)
     except Exception as exc:
@@ -7490,7 +9290,9 @@ def _log_session_stats(st):
 def run_streamlit():
     import streamlit as st
     global _STATE
-    st.set_page_config(layout="wide")  # 展示最大化：宽屏铺满视口
+    # 纯 Streamlit，无任何 HTML/CSS/JS 注入：界面只用 Streamlit 原生组件与默认主题。
+    # wide = 去掉居中最大宽度，整页铺满视口（Streamlit 原生布局参数）。
+    st.set_page_config(page_title="console", layout="wide")
     # ── 登录门（本地手机号）：开关开着就必须先登录，没有任何第三方 IdP ──
     if LOGIN_ENABLED:
         _sid = str(st.query_params.get("t") or "").strip()
@@ -7535,7 +9337,7 @@ def run_streamlit():
             st.error(f"无法访问向量库: {type(exc).__name__}: {exc}")
             st.stop()
     if st.session_state["collection_count"] == 0:
-        # 同 _qdrant_gate：0 条不一定是"没建库"——corpus 空目录是清空语义的合法终态，
+        # 同 probe 的 Qdrant 等待：0 条不一定是"没建库"——corpus 空目录是清空语义的合法终态，
         # 让会话原样跑空知识库（检索零命中走纯对话兜底），语料非空才报错指路。
         # 语料全目录扫描跟随 collection_count 的 TTL 失效（B3 同款：TTL 内不重扫，防
         # 每次 rerun 都 O(corpus)——用户放/删文档最多一个 TTL 后被识别）。
@@ -7594,8 +9396,8 @@ def _warm_engine(engine):
             # 嵌入/重排按后端预热：http=**等 infinity 真就绪再探**（2026-11-1 运行日志
             # 实证：预热线与 infinity 15s 冷加载赛跑——app 起监听后平台探测立刻触发
             # 预热，第一步 /v1/embeddings 就 ConnectionError 8001，整个 try 头部夭折
-            # → 生成探针没跑、本周期 llama 零装载、首问必背冷加载）。改用与 cmd_all
-            # 同一实现的 _wait_infinity_ready 两段式：成功即 embeddings/rerank 已真打
+            # → 生成探针没跑、本周期 llama 零装载、首问必背冷加载）。改用与 probe
+            # 同一实现的 _probe_infinity：成功即 embeddings/rerank 已真打
             # 一发（探针即预热）；失败只 warn，不把检索问题拖垮生成预热。
             if EMBED_BACKEND == "http" or RERANK_BACKEND == "http":
                 port = (os.environ.get("RAG_INFINITY_PORT") or "").strip()
@@ -7604,9 +9406,9 @@ def _warm_engine(engine):
                     port = m.group(1) if m else "8001"
                 # 预热线预算 = min(300, RAG_INFINITY_WAIT 常量)。cap 300 是刻意的：
                 # 预热是**增收益位**（失败只 warn，冷加载兜底），不许它把生成预热
-                # 拖住 20 分钟（.env 设 1200 是给 cmd_all 的"宁可久等"语义）。
+                # 拖住 20 分钟（.env 设 1200 是给 probe 的"宁可久等"语义）。
                 wait_budget = min(300.0, float(RAG_INFINITY_WAIT))
-                _ok, _el, _detail = _wait_infinity_ready(
+                _ok, _el, _detail = _probe_infinity(
                     port,
                     (os.environ.get("RAG_EMBED_MODEL_NAME") or EMBED_MODEL_NAME),
                     (os.environ.get("RAG_RERANK_MODEL_NAME") or RERANK_MODEL_NAME),
@@ -8328,6 +10130,7 @@ _STAGE_NEXT_ACTIONS = (
     (lambda stale, unknown: "A" in stale, lambda stale, unknown: "最小重跑: python chatbot.py process && python chatbot.py index" + _unknown_suffix(unknown)),
     (lambda stale, unknown: "B" in stale or "D" in stale, lambda stale, unknown: "最小重跑: python chatbot.py index（稠密走缓存增量）" + _unknown_suffix(unknown)),
     (lambda stale, unknown: "C" in stale, lambda stale, unknown: "最小重跑: python chatbot.py sparse" + _unknown_suffix(unknown)),
+    (lambda stale, unknown: "E" in stale, lambda stale, unknown: "最小重跑: python chatbot.py graph-build（Graph 必选）" + _unknown_suffix(unknown)),
 )
 
 
@@ -8604,11 +10407,163 @@ def cmd_stages(args=None):
         log(f"  ⏭  连不上 Qdrant（{type(exc).__name__}: {exc}）→ C/D 未验证（不算新鲜）")
         cd_unknown = True
 
+    # [E] 图谱是必选资产：缺失/异代/服务不可用都必须让 stages 红（退出码 1）。
+    log("[E] 图谱（必选第三路）")
+    if not os.path.exists(GRAPH_DB):
+        stale.append("E")
+        log("  ❌ 未构建 -> Graph 必选，需要: python chatbot.py graph-build")
+    else:
+        try:
+            with open(GRAPH_MANIFEST_JSON, encoding="utf-8") as fh:
+                _gm = json.load(fh)
+            _current_fp = locals().get("fingerprint")
+            _graph_fp = _gm.get("chunk_fingerprint")
+            _gver = int(_gm.get("graph_manifest_version") or 0)
+            _gcode = str(_gm.get("code_fingerprint") or "")
+            _galias = str(_gm.get("aliases_fingerprint") or "")
+            _ccode = _graph_code_fp()
+            try:
+                with open(ALIASES_FILE, "rb") as _af:
+                    _calias = hashlib.sha256(_af.read()).hexdigest()[:16]
+            except OSError:
+                _calias = "<unavailable>"
+            if _gver != GRAPH_DB_VERSION:
+                stale.append("E")
+                log(f"  ❌ 图版本 {_gver} ≠ 当前 {GRAPH_DB_VERSION} -> 需要: python chatbot.py graph-build")
+            elif _current_fp and _graph_fp != _current_fp:
+                stale.append("E")
+                log(f"  ❌ 图谱与当前分块不同代（图 {_graph_fp} / 当前 {_current_fp}）-> 需要: python chatbot.py graph-build")
+            elif _gcode != _ccode:
+                stale.append("E")
+                log(f"  ❌ 代码指纹不符（图 {_gcode} / 当前 {_ccode}）-> 需要: python chatbot.py graph-build")
+            elif _galias != _calias:
+                stale.append("E")
+                log(f"  ❌ 别名指纹不符（图 {_galias} / 当前 {_calias}）-> 需要: python chatbot.py graph-build")
+            else:
+                log(f"  ✅ {_gm.get('entities', '?')} 实体 / {_gm.get('relations', '?')} 关系 / "
+                    f"{_gm.get('communities', '?')} 社区（build {str(_gm.get('build_id', ''))[:8]}）")
+        except Exception as exc:
+            stale.append("E")
+            log(f"  ❌ 图谱清单不可读（{type(exc).__name__}: {exc}）-> 需要: python chatbot.py graph-build")
+    # manifest 之外再开一次 DB：旧 graph.kuzu + 新 manifest 的组合只有 open() 能识破。
+    if "E" not in stale:
+        try:
+            _gb = _KuzuGraphBackend.open()
+            if _gb is None:
+                stale.append("E")
+                log("  ❌ graph.kuzu 与 manifest 不同代/不可读 -> 需要: python chatbot.py graph-build")
+            else:
+                _gb.close()
+        except Exception as exc:
+            stale.append("E")
+            log(f"  ❌ graph.kuzu 打开失败（{type(exc).__name__}: {exc}）-> 需要: python chatbot.py graph-build")
+
     log("")
     log(_stage_next_action(stale, cd_unknown))
     # 退出码与 lexicon/compare-chunks 对齐：有阶段过期或未验证 = 1，全新鲜才 0，
     # 自动化才能用退出码判断"要不要重跑"（以前恒 0，判据形同虚设）。
     return 1 if (stale or cd_unknown) else 0
+
+
+# ── 图谱旁路：graph-build / graph-stats / graph-query ──────────────────────
+# 三个命令都不进 process/index 主流程：graph.kuzu 是纯派生件，重建只读 chunks.db，
+# 不写分块、不碰 Qdrant、不换别名。注意：Graph 是**必选**第三路（2026-11-22 定稿），
+# 图缺失/异代在检索期是 fail-closed（本轮失败），只有重建动作本身与主流程解耦。
+def cmd_graph_build(args=None):
+    """从分块产物构建 graph.kuzu：实体 → 提及 → 关系 → 社区 → 只读 Kùzu。"""
+    if args is None:
+        args = _build_parser().parse_args(["graph-build"])
+    if not os.path.exists(CHUNKS_DB):
+        sys.exit(f"❌ 找不到 {CHUNKS_DB}，请先运行: python chatbot.py process")
+    try:
+        meta = verify_chunks_freshness()
+    except Exception as exc:
+        sys.exit(f"❌ 分块产物不新鲜/不可读，拒绝建图（先重跑 process）: {type(exc).__name__}: {exc}")
+    _read_meta, chunks = chunks_db_read()
+    if not chunks:
+        sys.exit("❌ chunks.db 里没有分块记录，请先运行: python chatbot.py process")
+    limit = int(getattr(args, "limit", 0) or 0)
+    builder = _GraphBuilder(
+        chunks, meta,
+        limit=limit or None,
+        min_pair_weight=int(getattr(args, "min_pair_weight", GRAPH_BUILD_MIN_PAIR)),
+        max_communities=int(getattr(args, "max_communities", GRAPH_BUILD_MAX_COMMUNITIES)),
+        include_titles=not bool(getattr(args, "no_titles", False)),
+    )
+    try:
+        with FileLock(GRAPH_DB + ".lock", timeout=1):
+            builder.build_kuzu()
+    except Timeout:
+        sys.exit(f"❌ 另一个 graph-build 正在写 {GRAPH_DB}（锁 {GRAPH_DB}.lock）")
+    # 进程内句柄可能是旧库：重建后立刻失效，下一次查询重新加载（服务无需重启）。
+    _graph_reset()
+    return 0
+
+
+def cmd_graph_stats(args=None):
+    """只读统计：Kùzu 图库规模与 Top 榜。"""
+    backend = _KuzuGraphBackend.open()
+    if backend is None:
+        sys.exit(f"❌ 找不到/无法加载 {GRAPH_DB}，请先运行: python chatbot.py graph-build")
+    try:
+        meta = backend._meta
+        counts = {}
+        for name, table in (("entities", "Entity"), ("mentions", "MENTIONS"),
+                            ("relations", "RELATES"), ("communities", "Community")):
+            counts[name] = int(backend._rows(f"MATCH ()-[r:{table}]->() RETURN count(r)")[0][0]) if table in ("MENTIONS", "RELATES") else int(backend._rows(f"MATCH (n:{table}) RETURN count(n)")[0][0])
+        log(f"🕸 Kùzu 图库: {GRAPH_DB}")
+        log(f"  build {meta.get('build_id', '?')} / 分块指纹 {meta.get('chunk_fingerprint', '?')} / 构建于 {meta.get('built_at', '?')}")
+        log(f"  {counts['entities']} 实体 / {counts['mentions']} 提及 / {counts['relations']} 关系 / {counts['communities']} 社区")
+        log("  Top 实体（按 df）:")
+        for row in backend._rows("MATCH (e:Entity) RETURN e.name,e.kind,e.df,e.degree ORDER BY e.df DESC LIMIT 12"):
+            log(f"    {row[0]}（{row[1]}）df={row[2]} degree={row[3]}")
+        log("  Top 关系（按 weight）:")
+        for row in backend._rows("MATCH (h:Entity)-[r:RELATES]->(t:Entity) RETURN h.name,r.kind,t.name,r.weight ORDER BY r.weight DESC LIMIT 12"):
+            log(f"    {row[0]} --{row[1]}--> {row[2]}（{row[3]}）")
+        log("  社区（按 size）:")
+        for row in backend._rows("MATCH (c:Community) RETURN c.id,c.size,c.summary ORDER BY c.size DESC LIMIT 8"):
+            log(f"    {row[0]} size={row[1]} {str(row[2])[:100]}")
+    finally:
+        backend.close()
+    return 0
+
+
+def cmd_graph_query(args=None):
+    """调试图扩展：打印模式、命中实体、社区与最终 point_id 排名（可选原文）。"""
+    if args is None:
+        args = _build_parser().parse_args(["graph-query", "毛泽东"])
+    backend = _graph_backend()
+    if backend is None:
+        sys.exit("❌ Graph Kùzu 图库缺失/过期；先跑 python chatbot.py graph-build")
+    plan = backend.plan(args.query, source=getattr(args, "source", None))
+    if plan is None:
+        log("🕸 本轮未触发图谱通道（无实体命中，且不是全局/主题类问题）")
+        return 0
+    ranking = backend.rank(plan)
+    if getattr(args, "json", False):
+        print(json.dumps({"mode": plan.mode, "entities": ranking.entities,
+                          "communities": ranking.communities, "hits": ranking.to_step()["候选"],
+                          "elapsed_ms": ranking.elapsed_ms, "error": ranking.error},
+                         ensure_ascii=False, indent=2))
+        return 0
+    log(f"🕸 模式={plan.mode} 耗时={ranking.elapsed_ms}ms 候选={len(ranking.hits)} 降级={ranking.error or '无'}")
+    if ranking.entities:
+        log("  命中实体: " + ", ".join(f"{e['name']}({e['id']}, df={e['df']})" for e in ranking.entities))
+    if ranking.communities:
+        log("  命中社区: " + " | ".join(f"{c['id']} {c['summary'][:60]}" for c in ranking.communities))
+    chunks = None
+    if getattr(args, "text", False):
+        try:
+            _meta, chunks = chunks_db_read()
+        except Exception as exc:
+            log(f"  ⚠️  读取分块原文失败: {type(exc).__name__}: {exc}")
+    top_k = max(1, int(getattr(args, "top_k", 10) or 10))
+    for rank, hit in enumerate(ranking.hits[:top_k], 1):
+        text = ""
+        if chunks is not None and 0 <= hit.point_id < len(chunks):
+            text = (chunks[hit.point_id].get("child_text") or "").strip().replace("\n", " ")[:80]
+        log(f"  #{rank:>2} point_id={hit.point_id} score={hit.score:.4f} via={hit.via} {text}")
+    return 0
 
 
 # ── 构建期/发布前：索引清单离线自检（verify-build）──────────────────────────
@@ -8811,6 +10766,47 @@ def cmd_verify_build(args=None):
                 _bad(f"legacy 清单且对拍凭证不适用（{_f_why}）—— 本机跑一次 python chatbot.py embedpairs 生成"
                      "embed_parity.json 后重跑 verify-build；缺失凭证的镜像在下一次 index 只剩全量重算一条路")
 
+    # G Graph 必选资产（服务只读 graph.kuzu；镜像缺图 = 运行期必失败）
+    log("[G] Graph 必选资产（graph.kuzu + manifest 同代）")
+    if not os.path.exists(GRAPH_DB):
+        _bad(f"缺少 {GRAPH_DB}：Graph 必选，先跑 python chatbot.py graph-build 并把它带进镜像")
+    else:
+        try:
+            with open(GRAPH_MANIFEST_JSON, encoding="utf-8") as f:
+                _g = json.load(f)
+            _gver = int(_g.get("graph_manifest_version") or 0)
+            _gfp = _g.get("chunk_fingerprint")
+            _gcode = str(_g.get("code_fingerprint") or "")
+            _galias = str(_g.get("aliases_fingerprint") or "")
+            _ccode = _graph_code_fp()
+            try:
+                with open(ALIASES_FILE, "rb") as _af:
+                    _calias = hashlib.sha256(_af.read()).hexdigest()[:16]
+            except OSError:
+                _calias = "<unavailable>"
+            if _gver != GRAPH_DB_VERSION:
+                _bad(f"Graph 版本 {_gver} ≠ 当前 {GRAPH_DB_VERSION}；重跑 python chatbot.py graph-build")
+            elif _gfp != manifest.get("chunk_fingerprint"):
+                _bad(f"Graph 分块指纹 {_gfp} ≠ index_manifest {manifest.get('chunk_fingerprint')}；两代产物不能同镜像")
+            elif _gcode != _ccode:
+                _bad(f"Graph 代码指纹 {_gcode} ≠ 当前 {_ccode}；重跑 python chatbot.py graph-build")
+            elif _galias != _calias:
+                _bad(f"Graph 别名指纹 {_galias} ≠ 当前 {_calias}；重跑 python chatbot.py graph-build")
+            else:
+                log(f"  ✅ {_g.get('entities', '?')} 实体 / {_g.get('relations', '?')} 关系 / "
+                    f"{_g.get('communities', '?')} 社区（build {str(_g.get('build_id', ''))[:8]}）")
+        except Exception as exc:
+            _bad(f"Graph 清单不可读（{type(exc).__name__}: {exc}）；重跑 python chatbot.py graph-build")
+        if os.path.exists(GRAPH_DB):
+            try:
+                _gb = _KuzuGraphBackend.open()
+                if _gb is None:
+                    _bad("graph.kuzu 与 manifest 不同代/不可读；跑 python chatbot.py graph-build 后重新打包")
+                else:
+                    _gb.close()
+            except Exception as exc:
+                _bad(f"graph.kuzu 打开失败（{type(exc).__name__}: {exc}）；跑 python chatbot.py graph-build 后重新打包")
+
     if problems:
         log(f"❌ verify-build 未通过：{len(problems)} 项不一致（见上）—— 这份镜像不要发布")
         return 1
@@ -8949,7 +10945,8 @@ def cmd_evaluate(args=None):
         sys.exit("❌ --k 截断数必须 ≥ 1（示例: --k 1 3 5 10）")
     depth = max(k_list)
     rerank_used = bool(args.rerank)
-    engine = RAGEngine()
+    graph_flag = getattr(args, "graph", None)
+    engine = RAGEngine(graph=graph_flag)
     if not rerank_used:
         # 桩换在适配器层（_rerank_backend）而非构造参数 rerank：后者存的是重排模型懒加载
         # 缓存（(tokenizer, model, device) 三元组），TorchRerankBackend 拿它直接三拆包，
@@ -8959,6 +10956,7 @@ def cmd_evaluate(args=None):
         f"离线评估: {len(rows)} 条查询，截断 {k_list}（深度 {depth}），"
         f"重排 {'真重排（' + RERANK_BACKEND + '）' if rerank_used else '不加载（RRF 融合序桩）'}，"
         f"嵌入 {'http 服务' if EMBED_BACKEND == 'http' else 'torch 进程内'}"
+        f"，图谱 {'关' if engine._graph is None else '开（' + engine._graph.stats_line() + '）'}"
         + ("；compare-rewrite 对拍（raw=原始 query / gold=gold_rewrite，同链路同深度各跑一遍）" if compare else "")
     )
     # cells 聚合结构沿用（ ((_真值层的输出) ...) ）：单跑 key=(level, k)，对拍 key=(variant, level, k)
@@ -9198,6 +11196,8 @@ EXTERNAL_ENV_KEYS = {
     "OLLAMA_KV_CACHE_TYPE": "Ollama serve 读进程环境（f16/q8_0/q4_0）",
     # Ollama 服务端：FlashAttention 开关（KV 量化依赖它，写 1）
     "OLLAMA_FLASH_ATTENTION": "Ollama serve 读进程环境（1=开）",
+    # Ollama 服务端：并发槽数（本项目单用户 + 8G 内存；2 路会让 KV 同乘 2）
+    "OLLAMA_NUM_PARALLEL": "Ollama serve 读进程环境（1=单槽串行）",
     # torch MPS 分配闸门：HIGH 默认 1.7 会在 8G 统一内存上换页冻结（压到 1.0 后越界抛
     # 异常而不是拖死整机）；LOW 必须一起设——默认 1.4 > HIGH 1.0 会直接 RuntimeError
     "PYTORCH_MPS_HIGH_WATERMARK_RATIO": "torch 初始化时读（≤1.0）",
@@ -9208,11 +11208,11 @@ EXTERNAL_ENV_KEYS = {
 # 审计的 B 项据此对 .env 残留报错。**这些键永远不会回到代码**：对应能力已整体删除，
 # 不是"默认关闭"——别试图靠设值复活。
 RETIRED_ENV_KEYS = {
-    # 模型来源不再可配：构建期烘焙已移除（镜像不带权重），短名由 [all] 的
-    # ollama create 补建、权重文件由 base 镜像/fetch-models 供给——只剩 MODEL 短名一个口
-    "RAG_GEN_MODEL_MODELSCOPE": "模型烘焙已移除：来源固定 ModelScope（start.sh fetch-models），选模型只改 MODEL",
-    # 多连接下载并入 start.sh 后连接数硬编码（aria2 --split=16），键无处可读
-    "RAG_OLLAMA_DL_CONNS": "fetch-models 并入 start.sh：下载连接数已硬编码（aria2 --split=16）",
+    # 模型来源不再可配：构建期烘焙已移除（镜像不带权重），短名由 probe 的
+    # ollama create 补建、权重文件由 base 镜像/tools/fetch_models.sh 供给——只剩 MODEL 短名一个口
+    "RAG_GEN_MODEL_MODELSCOPE": "模型烘焙已移除：来源固定 ModelScope（tools/fetch_models.sh），选模型只改 MODEL",
+    # 多连接下载移出 start.sh 后连接数硬编码（aria2 --split=16），键无处可读
+    "RAG_OLLAMA_DL_CONNS": "fetch-models 移至 tools/fetch_models.sh：下载连接数已硬编码（aria2 --split=16）",
     "RAG_MODEL_DL_CONNS": "同上：检索模型下载连接数不再可配",
     # index_preflight 已收敛为"合同三证 + Qdrant 可达"（2026-11-10 嵌入服务化），精度
     # 由 runtime_infinity_dtype 单一事实源推导，全链 fp32 单一定档——覆写开关无对象
@@ -9233,6 +11233,13 @@ RETIRED_ENV_KEYS = {
     "RAG_EMBED_BATCH_SIZE": "全局批旋钮无消费者（构建走 RAG_HTTP_EMBED_BATCH，进程内 ST encode 用库默认），随 embed_batch_size() 退役",
     "RAG_CHILD_MIN_TOKENS": "子块最小长度零消费点（切分由 overlap+句界决定），早已不进切分指纹",
     "INDEX_DEVICE": "设备判定统一 get_device（mps>cuda>cpu），无独立索引设备（该键自诞生起零消费）",
+    # 2026-11-22 服务代码归零：自写等待整套删除（HTTP 超时/urllib3 Retry/Qdrant wait=True
+    # 接管），这两个键随之失去唯一消费者，按"能力已整体删除"具名退役
+    "RAG_WEIGHTS_BACKGROUND": "自写权重等待已删：权重由构建期供给（Dockerfile/fetch-models），运行期 fail-fast",
+    "RAG_MODEL_WAIT_SECS": "同上：模型等待秒数无消费者（已无自写等待）",
+    # 2026-11-24 用户拍板：http 后端 /rerank 契约没有 max_length 字段，配置项整体退役；
+    # 进程内 torch 备胎固定 384（见 RERANK_MAX_LENGTH 常量），不再提供"配了却不生效"的旋钮
+    "RAG_RERANK_MAX_LENGTH": "http 后端 /rerank 无 max_length 字段（配置无效）；torch 备胎固定 384，键退役",
 }
 
 
@@ -9513,11 +11520,11 @@ def cmd_deps_check(args):
 
 
 # ── 命令分发 ──
-# run-infinity/run-app（2026-11-11 audit A3）：shell/supervisord 编排的参数单点——
-# infinity 的 argv 唯一真相 = _infinity_spec，app 的真服务单源 = cmd_serve；两个
-# run-* 只包"看门狗(可选)+exec"。start.sh 与 supervisord.conf 都改为调它们，
-# 参数改动从此只发生在 Python 一处。
-COMMANDS = { "process": cmd_process, "index": cmd_index, "serve": cmd_serve, "all": cmd_all, "sparse": cmd_sparse, "compare-chunks": cmd_compare_chunks, "lexicon": cmd_verify_lexicon, "embedpairs": cmd_embedpairs, "stages": cmd_stages, "verify-build": cmd_verify_build, "evaluate": cmd_evaluate, "config-audit": cmd_config_audit, "run-infinity": cmd_run_infinity, "run-app": cmd_run_app, "deps-check": cmd_deps_check, }
+# 编排分工（2026-11-22 服务消亡，见 docs/reviews/service-elimination-plan-2026-11-22.md）：
+# shell/supervisord 不再自带业务逻辑 —— 启动门禁 + 就绪探测 + 分块指纹自检 + 预热
+# 全收敛为 probe（supervisord priority 20，非 0 退出给 supervisord 发 SIGTERM 退役容器）；
+# infinity argv 直书 supervisord.conf（无 Python 包装层）；app 真服务单源 = cmd_serve（exec streamlit）。
+COMMANDS = { "process": cmd_process, "index": cmd_index, "serve": cmd_serve, "probe": cmd_probe, "sparse": cmd_sparse, "compare-chunks": cmd_compare_chunks, "lexicon": cmd_verify_lexicon, "embedpairs": cmd_embedpairs, "stages": cmd_stages, "verify-build": cmd_verify_build, "evaluate": cmd_evaluate, "config-audit": cmd_config_audit, "deps-check": cmd_deps_check, "graph-build": cmd_graph_build, "graph-stats": cmd_graph_stats, "graph-query": cmd_graph_query, }
 
 
 def _build_parser():
@@ -9530,17 +11537,13 @@ def _build_parser():
     """
     parser = argparse.ArgumentParser(prog="chatbot.py", add_help=False)
     subs = parser.add_subparsers(dest="command")
-    descriptions = {"compare-chunks": "分块结果 A/B 比较", "evaluate": "离线检索评估（不依赖 Ollama）", "embedpairs": "嵌入对拍探针：本地 torch vs http 服务（cos≥0.999 准入）", "verify-build": "构建期/发布前离线自检：index_manifest 与当前切分/词表/模型指纹（不连 Qdrant）", "config-audit": "配置审计：.env 死键 / 退役键残留 / README §4 幻影键三向对账（全离线）", "run-infinity": "exec infinity_emb（argv 单点 _infinity_spec）；--watch=看门狗（复用已健康实例，实例消失退出 71）", "run-app": "exec 应用（真服务单源 cmd_serve）；--watch=看门狗（复用/归属不明 70/空闲接管）", "deps-check": "依赖 pin 对账：requirements.txt（缺省）或 Dockerfile 应用层（--app-layer）逐条 == 环境实装版本"}
+    descriptions = {"compare-chunks": "分块结果 A/B 比较", "evaluate": "离线检索评估（不依赖 Ollama）", "embedpairs": "嵌入对拍探针：本地 torch vs http 服务（cos≥0.999 准入）", "verify-build": "构建期/发布前离线自检：index_manifest 与当前切分/词表/模型指纹（不连 Qdrant）", "config-audit": "配置审计：.env 死键 / 退役键残留 / README §4 幻影键三向对账（全离线）", "probe": "启动探针：Qdrant/Ollama/模型/图就绪闸 + 分块指纹自检 + infinity 就绪等待 + 常驻预热（supervisord 编排单点，非 0 退役容器）", "deps-check": "依赖 pin 对账：requirements.txt（缺省）或 Dockerfile 应用层（--app-layer）逐条 == 环境实装版本", "graph-build": "构建图谱旁路：chunks.db → graph.kuzu（实体/提及/关系/社区；不碰 process/index）", "graph-stats": "图谱只读统计：实体/关系/社区规模与 Top 榜", "graph-query": "调试图谱扩展：实体链接 → 1 跳/社区 → point_id 排名"}
     for name in COMMANDS:
         sub = subs.add_parser(name, add_help=True, description=descriptions.get(name))
         if name == "compare-chunks":
             sub.add_argument("a", help="基线文件（改动前存档的分块产物）")
             sub.add_argument("b", nargs="?", default=DEFAULT_B, help=f"对照文件（默认 {DEFAULT_B}）")
             sub.add_argument("--allow", action="append", default=[], help="允许不同的字段名，可重复指定，例如 --allow contextual_text")
-        elif name in ("run-infinity", "run-app"):
-            # --watch 只服务于 supervisord 编排（看门狗语义见两命令 docstring/区块头注释）：
-            # start.sh 直接 exec 不带 --watch（脚本自身已经在做就绪闸+复用判定）。
-            sub.add_argument("--watch", action="store_true", help="看门狗：端口已有健康实例则复用监听（实例消失退出 71 交 supervisord 重拉）；不带则直接 exec 真服务")
         elif name == "deps-check":
             sub.add_argument("--app-layer", action="store_true", help="只对账 Dockerfile 应用层 RUN pip 装的 pin（容器构建期用；缺省对账全量 requirements.txt）")
         elif name == "lexicon":
@@ -9553,13 +11556,30 @@ def _build_parser():
             sub.add_argument("--compare-rewrite", action="store_true", help="对拍模式：每行还须有 gold_rewrite，同集跑 raw(query)/gold(改写上限)两遍并输出 Δ 读数")
             sub.add_argument("--k", type=int, nargs="+", default=(1, 3, 5, 10), help="截断集，最大值兼作检索深度（默认 1 3 5 10）")
             sub.add_argument("--out", default=None, metavar="FILE", help="把汇总与逐条明细写成 JSON 报告（tmp+replace 原子写）")
+            sub.add_argument("--graph", dest="graph", action="store_const", const=True, default=None,
+                             help="显式启用图谱第三路（默认即启用；与 --no-graph 互为消融开关）")
+            sub.add_argument("--no-graph", dest="graph", action="store_const", const=False,
+                             help="仅测试/消融关闭图谱（不加载图库、图通道 0ms）；生产路径不提供该开关")
+        elif name == "graph-build":
+            sub.add_argument("--limit", type=int, default=0, help="只取前 N 个分块建图（烟雾测试；0=全量）")
+            sub.add_argument("--min-pair-weight", type=int, default=GRAPH_BUILD_MIN_PAIR,
+                             help=f"共现边入图门槛（默认 {GRAPH_BUILD_MIN_PAIR}）")
+            sub.add_argument("--max-communities", type=int, default=GRAPH_BUILD_MAX_COMMUNITIES,
+                             help=f"社区数上限（默认 {GRAPH_BUILD_MAX_COMMUNITIES}）")
+            sub.add_argument("--no-titles", action="store_true", help="不把文档标题建成作品实体")
+        elif name == "graph-query":
+            sub.add_argument("query", help="待调试的查询文本")
+            sub.add_argument("--source", default=None, help="只在该来源内扩展")
+            sub.add_argument("--top-k", type=int, default=10, help="打印前 N 条（默认 10）")
+            sub.add_argument("--text", action="store_true", help="附带分块原文（从 chunks.db 按 point_id 取）")
+            sub.add_argument("--json", action="store_true", help="输出 JSON（给脚本消费）")
     return parser
 
 
 def usage():
     log("用法: python chatbot.py <命令> [参数]")
     log("  " + " ".join(COMMANDS))
-    log("Streamlit 界面: streamlit run chatbot.py")
+    log("Streamlit 界面: ./start.sh serve（或 python chatbot.py serve）")
 
 
 def main(argv=None):
@@ -9584,7 +11604,7 @@ def main(argv=None):
         result = COMMANDS[ns.command](ns)
     except Exception as exc:
         # 命令级兜底：受控失败（摘要 + 完整栈 + 退出码 1），不再裸 traceback 中断。
-        # SystemExit 不是 Exception 子类，_qdrant_gate 等显式 sys.exit 的退出码不受影响。
+        # SystemExit 不是 Exception 子类，cmd_serve 等显式 sys.exit 的退出码不受影响。
         log(f"❌ 命令 {name} 执行失败: {type(exc).__name__}: {exc}")
         log(traceback.format_exc().rstrip())
         return 1

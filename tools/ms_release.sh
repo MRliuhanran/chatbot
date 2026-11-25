@@ -36,11 +36,11 @@
 #   不自动重跑（2026-11-14 复盘实证：并行会话 docs 提交落在 push 后 6 分钟，窗口没踩中是运气）。
 #
 # 验收判据（新契约，2026-10-31 起；与部署事故复盘同源）:
-#   1) 启动期必须有 🔧 分块指纹: 索引=… / 当前=…（cmd_all 启动即打）。**到点未见 = FAIL**，
+#   1) 启动期必须有 🔧 分块指纹: 索引=… / 当前=…（probe 启动即打）。**到点未见 = FAIL**，
 #      不再按「未见=ABSENT 放行」——旧契约要等用户先发一次检索才打指纹行，10-31 事故正是
 #      这样漏过了 923/350。且两侧必须相等、索引侧必须等于 EXPECTED_FP。
 #   2) 模型装载/落位行（📦 [模型装载] 全部就绪（零下载命中） 或 [模型落位] ×≥2）。
-#   3) 运行日志无 RuntimeError、无 ❌ [all]（启动编排失败）；infinity 就绪行尽力检查。
+#   3) 运行日志无 RuntimeError、无 ❌ [probe]（启动探针失败）；infinity 就绪行尽力检查。
 #   4) 🧮 词表指纹 启动行只记录不阻断（稀疏侧仍由检索期词表闸门兜底）。
 set -euo pipefail
 
@@ -216,7 +216,7 @@ _preflight() {
   #    c) 已跟踪的数据文件被**就地改写**（commit 后又跑 sparse/index upsert）→ 磁盘状态与
   #       push 出去的内容不一致，本地 verify-build 仍绿，远端才炸。git status 抓这一类。
   local f
-  for f in artifacts/index_manifest.json artifacts/chunks.meta.json; do
+  for f in artifacts/index_manifest.json artifacts/chunks.meta.json artifacts/graph_manifest.json; do
     if ! git ls-files --error-unmatch "${f}" >/dev/null 2>&1; then
       echo "❌ preflight④: ${f} 未入 git（push 不会带上它，Dockerfile COPY 会失败）"
       echo "   先 git add ${f} 并提交。"
@@ -241,10 +241,15 @@ _preflight() {
   #    过期 → 镜像重组出旧/错数据。find 收集口径与 pack_big_storage.sh 逐字节一致（comm 依赖）。
   local pack_manifest="storage_pack/manifest.txt"
   local big_on_disk
-  big_on_disk="$(find storage -type f -size +10485760c ! -path '*/wal/*' ! -path 'storage/.deleted*' ! -name '*.removed*' ! -name '*.tmp*' | LC_ALL=C sort)"
+  # 收集口径必须与 tools/pack_big_storage.sh 逐字节一致（comm 比对依赖）：
+  # storage 下 >10MiB 大文件（排除 wal/.deleted/.removed/.tmp）+ Graph 必选资产 graph.kuzu。
+  big_on_disk="$({
+    find storage -type f -size +10485760c ! -path '*/wal/*' ! -path 'storage/.deleted*' ! -name '*.removed*' ! -name '*.tmp*'
+    if [ -f artifacts/graph.kuzu ]; then printf '%s\n' artifacts/graph.kuzu; fi
+  } | LC_ALL=C sort)"
   if [ -n "${big_on_disk}" ]; then
     if [ ! -f "${pack_manifest}" ]; then
-      echo "❌ preflight④: storage 有 >10MiB 大文件，但 storage_pack/manifest.txt 不存在"
+      echo "❌ preflight④: 有 >10MiB 发布资产（storage 大文件 / graph.kuzu），但 storage_pack/manifest.txt 不存在"
       echo "   魔搭已收紧：非 LFS 单文件 >10MiB 拒收（2026-11-14 pre-receive 实证）。"
       echo "   修复：bash tools/pack_big_storage.sh → git rm -r --cached <大文件> → git add -A storage_pack → 提交"
       exit 1
@@ -263,7 +268,7 @@ _preflight() {
       exit 1
     fi
   elif [ -f "${pack_manifest}" ] && [ -s "${pack_manifest}" ]; then
-    echo "❌ preflight④: 磁盘已无 >10MiB 大文件，但 storage_pack/manifest.txt 仍非空（pack 过期）"
+    echo "❌ preflight④: 磁盘已无 >10MiB 发布资产，但 storage_pack/manifest.txt 仍非空（pack 过期）"
     echo "   修复：bash tools/pack_big_storage.sh（重新生成为空 pack）→ git add -A storage_pack → 提交"
     exit 1
   fi
@@ -461,7 +466,7 @@ elif _wait_startup_fp; then
   echo "  ✅ 已见启动期分块指纹行：$(printf '%s\n' "${LOGS}" | grep -m1 '🔧 分块指纹' | sed 's/^ *//')"
 else
   echo "  ❌ 启动后 ${VERIFY_TIMEOUT}s 内未见 '🔧 分块指纹: 索引=… / 当前=…' 行"
-  echo "     新版本 cmd_all 启动期必打这一行；未见 = 应用没走完启动（或日志接口没拉到）。"
+  echo "     新版本 probe 启动期必打这一行；未见 = 应用没走完启动（或日志接口没拉到）。"
   echo "     不再按旧契约「未见=ABSENT 放行」——那正是 2026-10-31 923/350 事故漏检的缺口。"
   FAIL=1
 fi
@@ -539,13 +544,13 @@ printf '%s\n' "${LOGS}" | grep -cE '\[模型落位\]|检索模型落位' >/dev/n
 if printf '%s\n' "${LOGS}" | grep -q "RuntimeError"; then
   say "  ❌ 运行日志出现 RuntimeError:"; printf '%s\n' "${LOGS}" | grep -n "RuntimeError" | head -3; FAIL=1
 else say "  ✅ 无 RuntimeError"; fi
-# 启动编排失败（❌ [all] 是 cmd_all 退出容器交平台重启的那类行）必须算失败——不然 app
+# 启动编排失败（❌ [probe] 是 probe 退出非 0 触发 SIGTERM 退役容器的那类行）必须算失败——不然 app
 # 没起来、日志干净没错误的"空跑"会被误判成验收 PASS。
-if printf '%s\n' "${LOGS}" | grep -q '❌ \[all\]'; then
-  say "  ❌ 运行日志出现 ❌ [all]（启动编排失败）:"; printf '%s\n' "${LOGS}" | grep '❌ \[all\]' | head -3; FAIL=1
-else say "  ✅ 无 ❌ [all]"; fi
-printf '%s\n' "${LOGS}" | grep -q '\[all\] infinity 就绪' \
-  && say "  ✅ infinity: $(printf '%s\n' "${LOGS}" | grep -m1 '\[all\] infinity 就绪' | sed 's/^ *//')" \
+if printf '%s\n' "${LOGS}" | grep -q '❌ \[probe\]'; then
+  say "  ❌ 运行日志出现 ❌ [probe]（启动探针失败）:"; printf '%s\n' "${LOGS}" | grep '❌ \[probe\]' | head -3; FAIL=1
+else say "  ✅ 无 ❌ [probe]"; fi
+printf '%s\n' "${LOGS}" | grep -q '\[probe\] infinity 就绪' \
+  && say "  ✅ infinity: $(printf '%s\n' "${LOGS}" | grep -m1 '\[probe\] infinity 就绪' | sed 's/^ *//')" \
   || say "  ⚠️ 未见到 infinity 就绪行（torch/http 后端不编排或尚未就绪）"
 if printf '%s\n' "${LOGS}" | grep -q "❌"; then
   say "  ⚠️ 有 ❌ 行（人工过目是否有致命项）:"; printf '%s\n' "${LOGS}" | grep "❌" | tail -5

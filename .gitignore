@@ -35,6 +35,10 @@ artifacts/*
 # verify-build 与 tools/ms_release.sh 都把它当唯一 EXPECTED_FP 来源，**必须入仓**。它与 storage/
 # 是同一次 index 的产物，一起发布才能根治"数据落后于应用"（2026-10-31 923/350 事故）。
 !artifacts/index_manifest.json
+# Graph 必选（2026-11-22）：graph_manifest.json 是 ~453B 的同代清单，必须入仓（Dockerfile
+# COPY、verify-build 读取）；graph.kuzu（~15MB）>10MiB 且不入树，由 storage_pack 分片携带
+# （tools/pack_big_storage.sh），Dockerfile 从 pack 原位还原。
+!artifacts/graph_manifest.json
 corpus/
 *.pkl
 

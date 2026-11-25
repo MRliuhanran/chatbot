@@ -17,7 +17,10 @@ __pycache__/
 *.pyc
 .streamlit/secrets.toml*
 README.md
-tools/
+# tools/ 只放行构建期下载脚本（base 镜像构建若复用本上下文，S12 的 fetch-models 仍可用）；
+# 其余 tools/ 不进镜像/上下文。
+tools/*
+!tools/fetch_models.sh
 docs/
 artifacts/embeddings/
 artifacts/docs/
@@ -34,6 +37,17 @@ models/bge-m3/*
 models/bge-m3/1_Pooling/*
 !models/bge-m3/1_Pooling/config.json
 artifacts/chunks.json
+# 构建期向量缓存（2026-11-19）：本机可重建的 86MB 级缓存，只服务本地 index；
+# 不进镜像、也不该进构建上下文（Dockerfile 只 COPY index_manifest/chunks.meta 两个小文件）。
+artifacts/vector_cache.sqlite3*
+# 本机重建中间库：chunks.db（~90MB）只服务本地 graph-build/index，运行期/verify-build 不读；
+# 旧 SQLite graph.db（~13MB，2026-11-22 已换 Kùzu）不再被任何代码加载。
+artifacts/chunks.db
+artifacts/graph.db
+artifacts/graph.db.lock
+# Graph 必选资产 graph.kuzu（~15MB）：由 storage_pack 分片携带并在容器内还原，
+# 不再单独 COPY，故不进构建上下文重复上传；graph_manifest.json（453B）必须保留。
+artifacts/graph.kuzu
 .ruff_cache/
 .pytest_cache/
 .DS_Store

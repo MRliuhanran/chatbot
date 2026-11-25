@@ -7,9 +7,10 @@
 
 · process：复用率（文档分块缓存命中）与 chunks/s 趋势。复用率意外走低 = 切分参数或
   splitter 版本变了导致增量失效，与 stages 的 A 段互为印证。
-· index：缓存命中率 hit/(hit+miss) 与 cache_saved —— 回答"这轮重算了多少、有没有整份重写
-  npz"；embed_s 与 write_s 的比值定位慢段；写批构造/往返分解校验并发派生（构造被 GIL 串行、
-  只有往返能真并发——两者比值偏离派生假设时该调 RAG_INDEX_WRITE_WORKERS）。
+· index：向量复用率 reuse/(reuse+recompute) 与来源分布（clone / hybrid / http / empty）——
+  回答"这轮真的重算了多少、缓存有没有参与"；embed_s 与 write_s 的比值定位慢段；
+  写批构造/往返分解校验并发派生（构造被 GIL 串行、只有往返能真并发——两者比值偏离
+  派生假设时该调 RAG_INDEX_WRITE_WORKERS）。
 · sparse：点数、页并发与墙钟（词表调整频率与重建成本的对照）。
 · 各 stage 墙钟 p50/p95：只比成功构建之间，失败不会伪装成"很慢的一次正常构建"。
 
@@ -39,9 +40,16 @@ def _num_field(rows, key):
 
 
 def _hit_rates(index_rows):
+    """缓存复用率：只统计真正走过内容哈希缓存的两条路（http/hybrid）。
+
+    clone 的 reuse_points = 全部点，但那是服务端快照克隆、没有查缓存；把它算进来
+    会让"缓存命中率"恒为 1，把缓存本身的效果掩盖掉。empty 无点可言，同样跳过。
+    """
     rates = []
     for r in index_rows:
-        hit, miss = r.get("cache_hit"), r.get("cache_miss")
+        if r.get("vectors_source") not in ("http", "hybrid"):
+            continue
+        hit, miss = r.get("reuse_points"), r.get("recompute_points")
         if isinstance(hit, (int, float)) and isinstance(miss, (int, float)) and hit + miss > 0:
             rates.append(hit / (hit + miss))
     return rates
@@ -53,7 +61,7 @@ def summarize(rows):
     unknown = []
     for r in rows:
         stage = r.get("stage")
-        (buckets[stage] if stage in buckets else unknown).append(r)
+        buckets.get(stage, unknown).append(r)
     out = {
         "rows": len(rows),
         "unknown_stage_rows": len(unknown),
@@ -90,6 +98,7 @@ def summarize(rows):
             }
             entry["workers_seen"] = sorted({r.get("write_workers") for r in bucket if isinstance(r.get("write_workers"), int)})
             entry["precision_seen"] = sorted({r.get("precision") for r in bucket if r.get("precision")})
+            entry["vectors_source_seen"] = sorted({r.get("vectors_source") for r in bucket if r.get("vectors_source")})
         if stage == "sparse":
             entry["points"] = {"p50": pct(_num_field(bucket, "points"), 0.5), "p95": pct(_num_field(bucket, "points"), 0.95)}
             entry["workers_seen"] = sorted({r.get("workers") for r in bucket if isinstance(r.get("workers"), int)})
@@ -118,7 +127,8 @@ def _print_human(s, path):
                   f" chunks={fmt(e['counts']['chunks'])} parents={fmt(e['counts']['parents'])}")
         if stage == "index":
             cr = e.get("cache_hit_rate") or {}
-            print(f"  稠密缓存命中率 p50: {fmt(cr['p50'])}（最新 {fmt(cr['latest'])}）——低=语料/嵌入代码/模型变动触发重算")
+            print(f"  向量复用率 p50: {fmt(cr['p50'])}（最新 {fmt(cr['latest'])}）——低=语料/嵌入代码/模型变动触发重算")
+            print(f"  来源分布: {e.get('vectors_source_seen')}（clone=整库克隆不查缓存；hybrid=内容哈希缓存参与）")
             emb, wr = e.get("embed_s") or {}, e.get("write_s") or {}
             print(f"  阶段分解 p50:  嵌入 {fmt(emb['p50'])}s / 写批 {fmt(wr['p50'])}s ——比值定位慢段")
             crt = e.get("construct_rtt_s") or {}

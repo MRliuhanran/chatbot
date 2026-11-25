@@ -22,10 +22,12 @@ requests==2.32.4
 # 只有 macOS 本地（无 /proc、无 cgroup）才靠 psutil 读可用量 —— 缺了它熔断在本地直接失效。
 psutil==7.0.0
 # 检索侧 http 后端的外部推理服务（2026-10-30 起 .env=http/http：bge-m3 + bge-reranker-v2-m3
-# 同实例）。本地 start.sh _ensure_infinity 起、容器 cmd_all 起——都是进程外，不进 chatbot
-# 进程。版本 = 本地实测组合；Dockerfile 应用层同键补装（base 重层没带，见 Dockerfile RUN）。
+# 同实例）。由 supervisord.conf 的 infinity program 托管（本地与容器同一份编排）——进程外，
+# 不进 chatbot 进程。版本 = 本地实测组合；Dockerfile 应用层同键补装（base 重层没带）。
 infinity-emb[torch,server]==0.0.76
 qdrant-client==1.19.0
+# 嵌入式图数据库（Kùzu，外部组件；单文件 Cypher，无自写图服务）。2026-11-22 取代 graph_service.py。
+kuzu==0.11.3
 # .env 加载（chatbot.py 顶部）。缺失即报错、不静默跳过 —— 静默跳过会让 .env 的
 # MODEL/OLLAMA_BASE_URL 全失效，程序悄悄跑在代码默认值上，极难定位。
 python-dotenv==1.1.1
@@ -78,12 +80,25 @@ pydantic==2.11.7
 # 否则容器多进程日志安全静默退化。传递依赖 portalocker 已在下方闭包区锁定。
 concurrent-log-handler==0.9.31
 
-# 进程编排（D4，2026-11-11，可选）：supervisord 托管 Qdrant/Ollama/infinity/应用四进程
-# （./start.sh supervisor）。容器默认入口仍是 chatbot.py all（模型引导 + 两段式就绪门
-# supervisor 表达不了），故不进 Docker 的 pip 层 —— 只服务本地/手动编排，不装不影响。
+# index/sparse 单例锁（2026-11-18 换芯）：chatbot.py 顶部显式 `from filelock import ...`，
+# 两入口共用一把内核 flock（artifacts/.index.lock）。进程崩溃/被 kill -9 时内核自动释放，
+# 不存在陈旧锁/PID 复用，取代原手写「O_EXCL + pid 判活 + TOCTOU 接管」~120 行。
+# 它同时是 huggingface_hub 的传递依赖（base 层本就在场），按"直接 import 就显式钉"
+# 政策从下方闭包区上移；Dockerfile 应用层同键补装。
+filelock==3.18.0
+
+# 生成侧官方 SDK（B3，2026-11-22）：stream_chat 用 ollama.Client 流式对话（保留
+# 事件契约 / mem guard / turn timeout 薄包装），替代自写 NDJSON 解析；0.6.3 = 本地
+# 实证版本（依赖 httpx 0.28.1，已在本清单闭包区）。Dockerfile 应用层同键补装。
+ollama==0.6.3
+
+# 进程编排（D4，2026-11-11；2026-11-22 起是**唯一**编排面）：supervisord 托管
+# Qdrant/Ollama/probe/app/infinity 五进程（本地 ./start.sh start 或容器 ENTRYPOINT）。
+# 服务代码归零后 chatbot.py 的 all/run-* 已删除，容器也改为 supervisord 入口，
+# 故它同时进 Dockerfile 应用层 pin（deps-check --app-layer 逐条对账）。
 supervisor==4.3.0
 
-# --- 传递闭包（上述依赖解析出的间接包，同样锁定本地现役版本，60 个）---
+# --- 传递闭包（上述依赖解析出的间接包，同样锁定本地现役版本，65 个）---
 # 说明：pydantic 已升出此列 —— 2026-11-11 D5 起 chatbot.py 显式 `from pydantic import …`，
 # 归入直接依赖区（此前它只是 qdrant-client 的必需传递依赖）。scikit-learn / pytest 与
 # 本项目无关，保持不装（"运行时不含测试框架"依然成立）。
@@ -98,7 +113,6 @@ charset-normalizer==3.4.2
 click==8.2.1
 cryptography==48.0.0
 exceptiongroup==1.3.0
-filelock==3.18.0
 fsspec==2026.6.0
 grpcio==1.80.0
 h11==0.16.0
@@ -150,6 +164,14 @@ sympy==1.14.0
 # （tokenizers 已上移直接依赖区，2026-11-12 A4：chatbot.py 直接 import，见上）
 toml==0.10.2
 tqdm==4.70.1
+# typer：infinity-emb[server] 的 CLI 骨架传递依赖。**本地与容器有意分叉，本 pin 绝不
+# 进 Dockerfile**：infinity-emb 0.0.76 声明 typer>=0.12.5,<0.13 → 容器 fresh 安装必得
+# 0.12.5，配套 base 层 click==8.1.8（typer 0.12.5 与 click 8.2 不兼容，typer 0.15.1 起
+# 才支持）——钉 0.16 进容器会与该约束冲突炸构建。本地 0.16.0 是被 chromadb/deepeval/
+# spacy/weasel 等无关同居包拉进全局环境的（违反 infinity-emb 声明约束共存，降级会
+# 弄坏它们），组合经 infinity_emb --help 与 8001 服务运行实测可用。钉住 = deps-check
+# 盯住本地漂移（谁再动 typer 当场红，而不是 infinity-emb 重装时被 pip 静默降成 0.12.5）。
+typer==0.16.0
 typing-extensions==4.16.0
 typing-inspection==0.4.4
 urllib3==2.8.0
