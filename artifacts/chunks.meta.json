@@ -1,18 +1,19 @@
 {
   "meta_version": 1,
-  "fingerprint": "3502968fe6f7039e",
+  "fingerprint": "7f3b597a39e8d5ab",
   "chunking_config": {
     "child_max_tokens": 128,
     "parent_max_tokens": 512,
     "parent_min_tokens": 192,
     "chunk_overlap": 32,
+    "contextual_prefix_chars": 120,
     "normalize_quotes": true,
     "text_opencc": "t2s",
     "ftfy_fix": "{\"fix_character_width\": false, \"fix_encoding\": true, \"fix_latin_ligatures\": false, \"fix_line_breaks\": false, \"fix_surrogates\": false, \"remove_control_chars\": false, \"remove_terminal_escapes\": false, \"uncurl_quotes\": false, \"unescape_html\": false}",
     "embed_model": "./models/bge-m3",
     "embed_model_content": "7a66ee5161b0",
     "splitter": "0.33.0",
-    "chunking_code": "888afa9b7f3ff2c8"
+    "chunking_code": "4878d77b0b81a571"
   },
   "sources": {
     "毛泽东文集 第1卷 001 在新民学会长沙会员大会上的发言.txt": "8cc28af58f799534",
@@ -1015,6 +1016,6 @@
   },
   "total_chunks": 21255,
   "total_parents": 4852,
-  "reused_documents": 997,
-  "build_time": "2026-11-01T11:11:14"
+  "reused_documents": 0,
+  "build_time": "2026-11-19T23:33:11"
 }

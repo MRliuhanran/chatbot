@@ -1,9 +1,9 @@
 {
   "manifest_version": 1,
-  "chunk_fingerprint": "3502968fe6f7039e",
+  "chunk_fingerprint": "7f3b597a39e8d5ab",
   "lexicon_fingerprint": "d491515c19757aac",
-  "collection": "rag_documents_v1__783292ca",
-  "build_id": "783292ca4bf843b482a5f725c6f8e017",
+  "collection": "rag_documents_v1__e30e7417",
+  "build_id": "e30e7417c91e4868a89dc27361d3caf4",
   "points": 21255,
   "embed_model_content": "7a66ee5161b0",
   "embed_precision": "fp32",
@@ -15,21 +15,7 @@
     "content_key": "5b1de3c8b2f1",
     "code_key": "acecba7f3ca6"
   },
-  "migration": {
-    "mode": "shard-snapshot-clone",
-    "from_collection": "rag_documents_v1__b883ae18",
-    "prev_identity": {
-      "engine": "infinity-http",
-      "model": "bge-m3",
-      "version": "0.0.76",
-      "dtype": "float32",
-      "content_key": "5b1de3c8b2f1",
-      "code_key": "acecba7f3ca6"
-    },
-    "credit": "v2-manifest",
-    "min_cos": null,
-    "at": 1794317052
-  },
+  "migration": null,
   "qdrant_server": "1.19.1",
-  "built_at": "2026-11-10T21:24:12"
+  "built_at": "2026-11-21T16:26:56"
 }
