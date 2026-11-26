@@ -83,11 +83,15 @@ COPY models/bge-m3/1_Pooling/config.json /app/models/bge-m3/1_Pooling/config.jso
 # filelock（2026-11-18）= index/sparse 单例锁（chatbot.py 顶部直接 import；base 的
 # huggingface_hub 链本会装，显式钉防解析漂移）；ollama（2026-11-22 B3）= 生成侧官方
 # SDK（stream_chat 用它替代自写 NDJSON 解析；0.6.3 = 本地实证版本，依赖 httpx 0.28）。
+# semantic-text-splitter（2026-11-26）= 切分指纹**显式记录其版本**（_chunking_config_fingerprint
+# 的 splitter 字段）；base 里的版本若与建索引时不同，容器现算指纹必≠清单、verify-build
+# 直接红——必须应用层显式钉成与本地同版。pyahocorasick（2026-11-26）= Graph Kùzu 实体
+# 匹配自动机（必选第三路；base 可能没有，缺了 verify-build [G] 直接 ModuleNotFoundError）。
 # 缺装时代码各自软降级（缓存退场/观测退场；evaluate 容器内跑会 ImportError；锁缺包则
 # index/sparse 启动即 ImportError），装齐 = 容器与本地功能对等，不等的话容器悄悄少能力
 # 还难发现。
 # ⚠️ 单行 exec-form JSON 数组不能跨行续写（魔搭 parser 把续行当独立指令，见上）。
-RUN ["pip", "install", "--no-cache-dir", "--retries", "10", "--timeout", "120", "-i", "https://pypi.org/simple", "cachetools==7.1.4", "pydantic-settings==2.14.1", "opentelemetry-api==1.42.1", "opentelemetry-sdk==1.42.1", "opentelemetry-exporter-otlp-proto-http==1.42.1", "ir_measures==0.4.3", "pytrec-eval-terrier==0.5.11", "scipy==1.15.3", "concurrent-log-handler==0.9.31", "sentence-transformers==3.4.1", "filelock==3.18.0", "ollama==0.6.3"]
+RUN ["pip", "install", "--no-cache-dir", "--retries", "10", "--timeout", "120", "-i", "https://pypi.org/simple", "cachetools==7.1.4", "pydantic-settings==2.14.1", "opentelemetry-api==1.42.1", "opentelemetry-sdk==1.42.1", "opentelemetry-exporter-otlp-proto-http==1.42.1", "ir_measures==0.4.3", "pytrec-eval-terrier==0.5.11", "scipy==1.15.3", "concurrent-log-handler==0.9.31", "sentence-transformers==3.4.1", "filelock==3.18.0", "ollama==0.6.3", "semantic-text-splitter==0.33.0", "pyahocorasick==2.3.1"]
 
 # ── 应用层依赖自检（2026-11-12 audit A4）：两行 pip 装完立刻对账，任何一行钉的版本
 #    ≠ 实装版本（镜像源劫持/解析漂移/单行笔误）当场构建失败，不等运行期炸在启动日志里。
