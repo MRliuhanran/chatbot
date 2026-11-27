@@ -45,6 +45,34 @@ def test_missing_graph_raises(chatbot_mod, monkeypatch, tmp_path):
         chatbot_mod._graph_reset()
 
 
+def test_chunks_meta_falls_back_to_json_without_db(chatbot_mod, monkeypatch, tmp_path):
+    """容器不带 chunks.db：meta 必须能从同代 chunks.meta.json 读回（2026-11-27 远程实证）。"""
+    meta_json = tmp_path / "chunks.meta.json"
+    meta_json.write_text('{"fingerprint": "deadbeefdeadbeef"}', encoding="utf-8")
+    monkeypatch.setattr(chatbot_mod, "CHUNKS_DB", str(tmp_path / "missing.db"))
+    monkeypatch.setattr(chatbot_mod, "CHUNKS_META_JSON", str(meta_json))
+    assert chatbot_mod.chunks_meta_read()["fingerprint"] == "deadbeefdeadbeef"
+
+
+def test_chunks_meta_none_when_db_and_json_missing(chatbot_mod, monkeypatch, tmp_path):
+    """库与 JSON 都没有 → None（Graph 打开继续 fail-closed，不静默放行）。"""
+    monkeypatch.setattr(chatbot_mod, "CHUNKS_DB", str(tmp_path / "missing.db"))
+    monkeypatch.setattr(chatbot_mod, "CHUNKS_META_JSON", str(tmp_path / "missing.json"))
+    assert chatbot_mod.chunks_meta_read() is None
+
+
+def test_graph_opens_without_chunks_db(chatbot_mod, monkeypatch, tmp_path):
+    """镜像按设计不带 chunks.db；Graph 打开必须回退 chunks.meta.json 而不是拒绝加载。"""
+    monkeypatch.setattr(chatbot_mod, "CHUNKS_DB", str(tmp_path / "missing.db"))
+    chatbot_mod._graph_reset()
+    try:
+        backend = chatbot_mod._graph_backend()
+        assert backend is not None
+        assert backend.epoch
+    finally:
+        chatbot_mod._graph_reset()
+
+
 def test_breaker_trips_and_recovers(chatbot_mod, monkeypatch):
     """连续失败到阈值 → 打开；冷却到期自动半开；ok() 清零失败计数（不提前关闸）。"""
     monkeypatch.setattr(chatbot_mod, "GRAPH_BREAKER_COOLDOWN_S", 0.2)

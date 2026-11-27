@@ -2778,6 +2778,28 @@ def chunks_meta_db_read():
         conn.close()
 
 
+def chunks_meta_read():
+    """读分块 meta：产物库优先，库不存在/无 meta 时回退到同代 JSON 派生副本。
+
+    容器按设计不带 `chunks.db`（~90MB，仅本地 process/graph-build 需要；Dockerfile
+    不 COPY、.dockerignore 排除），但 `artifacts/chunks.meta.json` 随镜像发布。
+    Graph 打开与运行期新鲜度判断在容器里只能读这份 JSON —— 旧实现只读库，缺库即
+    “缺少分块指纹，Graph 必选，拒绝加载”，生产构建/启动必挂（2026-11-27 远程
+    BuildFailed 实证）。JSON 是 `chunks_db_write` 单事务提交后的原子派生副本，
+    字段与库内 meta 同源；库存在且可读时仍以库为准，不让派生副本反客为主。
+    """
+    if os.path.exists(CHUNKS_DB):
+        meta = chunks_meta_db_read()
+        if meta is not None:
+            return meta
+    try:
+        with open(CHUNKS_META_JSON, encoding="utf-8") as f:
+            meta = json.load(f)
+        return meta if isinstance(meta, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
 def chunks_db_write(meta, chunks):
     """单事务发布整份产物（chunks + meta 同一 COMMIT）：中途被杀/掉电 = 回滚上一完整
     提交，无撕裂窗口。成功后立即导出 chunks.meta.json 派生兼容副本（发布链消费）。"""
@@ -5732,7 +5754,7 @@ class _KuzuGraphBackend:
                 if mv is not None and dv is not None and str(mv) != str(dv):
                     log(f"❌ Graph Kùzu Meta {key} 与 manifest 不一致；重跑 graph-build")
                     return None
-            current = chunks_meta_db_read() if os.path.exists(CHUNKS_DB) else None
+            current = chunks_meta_read()
             current_fp = (current or {}).get("fingerprint")
             if not current_fp:
                 log("❌ 缺少分块指纹，Graph 必选，拒绝加载")

@@ -82,3 +82,53 @@ docker buildx build --load \
   仓库恢复后执行一次 `bash tools/ms_release.sh` 即可覆盖（preflight 已包含本次所有检查）。
 - 合成 base 是 arm64，不能替代生产 x86_64 的 wheel/ABI 验证；本次只证明 Dockerfile 逻辑、
   数据接线、分片还原与 verify-build 判据正确。
+
+## 6. 2026-11-27 首次真实生产构建：BuildFailed → 修复 → 复验
+
+官方 base 仓库仍不可达，但 ModelScope 构建机在平台内网可以拉取 base，因此本次直接走
+`tools/ms_release.sh` 的真实发布链路（push → build_image）完成生产验证。
+
+### 6.1 失败现场
+
+推送与触发均成功；构建进行 14 分钟后在 Dockerfile 最后一步失败：
+
+```text
+#29 [23/23] RUN ["python", "chatbot.py", "verify-build"]
+  ✅ 1422 实体 / 5954 关系 / 41 社区（build c5034714）
+  ❌ 缺少分块指纹，Graph 必选，拒绝加载
+  ❌ graph.kuzu 与 manifest 不同代/不可读；跑 python chatbot.py graph-build 后重新打包
+  ❌ verify-build 未通过：1 项不一致
+ERROR: failed to solve: process "python chatbot.py verify-build" did not complete successfully: exit code: 1
+```
+
+### 6.2 根因
+
+生产镜像按设计**不带 `chunks.db`**（~86MB，仅本地 `process`/`graph-build` 需要；
+Dockerfile 不 COPY、`.dockerignore` 排除），只带同代派生的 `artifacts/chunks.meta.json`。
+但 `_KuzuGraphBackend.open()` 只从 `chunks.db` 读当前分块指纹：
+
+```python
+current = chunks_meta_db_read() if os.path.exists(CHUNKS_DB) else None
+current_fp = (current or {}).get("fingerprint")
+if not current_fp:
+    log("❌ 缺少分块指纹，Graph 必选，拒绝加载")
+    return None
+```
+
+容器里 `CHUNKS_DB` 不存在 → `current=None` → 直接拒绝加载。此前的合成 base 验证
+为了补 `gen_tokenizer` 一并注入了 `chunks.db`，把这个“本地有、生产没有”的缺口掩盖了；
+这正是合成 base 不能替代真实生产构建的原因。
+
+### 6.3 修复
+
+新增 `chunks_meta_read()`：**库优先，库不存在/无 meta 时回退 `CHUNKS_META_JSON`**。
+`CHUNKS_META_JSON` 是 `chunks_db_write()` 单事务提交后原子导出的派生副本，字段与库内
+meta 同源；库存在时仍以库为准，不让派生副本反客为主。Graph 打开改用该函数。
+新增 3 条回归：JSON 回退、两者皆缺返回 None、无 `chunks.db` 时 Graph 仍可打开。
+
+### 6.4 复验
+
+- 本地 `verify-build`：把 `artifacts/chunks.db` 临时移走（精确模拟容器）→ 通过；
+- 合成 base **不再注入 `chunks.db`** 重新 `docker buildx build` → `verify-build` 通过，
+  Graph 正常加载 1422 实体 / 5954 关系 / 41 社区；
+- `pytest tests/test_graph.py`：8 passed；`./start.sh lint`：基线 221 → 221。
