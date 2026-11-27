@@ -132,3 +132,37 @@ meta 同源；库存在时仍以库为准，不让派生副本反客为主。Gra
 - 合成 base **不再注入 `chunks.db`** 重新 `docker buildx build` → `verify-build` 通过，
   Graph 正常加载 1422 实体 / 5954 关系 / 41 社区；
 - `pytest tests/test_graph.py`：8 passed；`./start.sh lint`：基线 221 → 221。
+
+## 7. 2026-11-27 第二次生产构建：镜像构建成功，部署启动失败（supervisord 日志目录）
+
+修复 Graph 回退后重新发布，状态从 `Building` 正常走到 `Deploying`（说明镜像构建与
+`verify-build` 已通过），但约 1 分钟后转为 `DeployFailed`。运行日志：
+
+```text
+[2026-11-27 23:08:39] Error: The directory named as part of the path
+/app/artifacts/logs/supervisord-main.log does not exist
+[2026-11-27 23:08:40] Function instance exited unexpectedly(code 2, message:no such file or directory)
+with start command 'supervisord -n -c /app/supervisord.conf'.
+```
+
+### 7.1 根因
+
+`supervisord.conf` 的 `logfile=%(here)s/artifacts/logs/supervisord-main.log` 需要
+`/app/artifacts/logs/` 预先存在；git 不跟踪空目录，Dockerfile 只 COPY 了 `artifacts/`
+下几个文件，生产 base 也没有这个目录。本地 `./start.sh` 启动前会 `mkdir -p artifacts/logs`，
+容器没有这层封装，于是 supervisord 直接拒启（退出码 2）。
+
+### 7.2 修复
+
+- Dockerfile 显式 `RUN ["mkdir", "-p", "/app/artifacts/logs"]`；
+- 顺带加固：数据层 `rm -rf` 纳入 `/app/artifacts/chunks.db` 与 `chunks.json`。容器按设计
+  只读 `chunks.meta.json`；若未来 base 重建时带进旧 `chunks.db`，`chunks_meta_read()`
+  会优先读旧库指纹，导致 Graph 异代。现在从镜像层直接清掉这一类旧产物。
+
+### 7.3 复验
+
+- 合成 base（不注入 `chunks.db`）重新构建：`verify-build` 通过；
+- 容器内 `test -d /app/artifacts/logs` → `DIR_OK`；
+- 容器内 `timeout 8 supervisord -n -c /app/supervisord.conf`：正常打印
+  `supervisord started` 并 spawn `ollama/qdrant/probe/app/infinity`，无
+  `does not exist`（合成 base 缺 qdrant 二进制/模型，qdrant/infinity 退出属预期）。

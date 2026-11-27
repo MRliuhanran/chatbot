@@ -65,6 +65,11 @@ COPY chatbot.py /app/chatbot.py
 # supervisord 直接托管 qdrant/ollama/probe/app/infinity 五个 program（argv 全在 conf 里；
 # probe 非 0 退出即 SIGTERM supervisord 退役容器）。
 COPY supervisord.conf /app/supervisord.conf
+# supervisord 内部日志目录：git 不跟踪空目录，/app/artifacts 里只有上面 COPY 的几个文件；
+# 不建则 supervisord 启动即拒启（2026-11-27 远程 DeployFailed 实证：
+# "The directory named as part of the path /app/artifacts/logs/supervisord-main.log
+# does not exist"）。本地 ./start.sh 会在启动前 mkdir，容器没有这层封装，必须显式建。
+RUN ["mkdir", "-p", "/app/artifacts/logs"]
 # Dockerfile 本体进镜像（2026-11-12 A4/A9）：① deps-check --app-layer 的 pin 唯一
 # 真相就是本文件（清单现场从它解析），没有它容器内自检无从对账；② 运行期排障时
 # 镜像自带"自己是怎么构建的"配方（base tag/pip 钉值都在），不再依赖构建机留档。
@@ -107,7 +112,10 @@ RUN ["python", "chatbot.py", "deps-check", "--app-layer"]
 # 不删的后果：base 旧 collection 的 segment/raft 状态与新 collection 混在同一个 /app/storage
 # （同一集合目录名合并后可能读到旧 segment），已从语料删掉的 txt 也会留在 /app/corpus，
 # 于是容器内现算的语料/分块指纹与 manifest 永远对不上——正是 923/350 事故的形态。
-RUN ["rm", "-rf", "/app/storage", "/app/corpus", "/app/lexicon"]
+# chunks.db/chunks.json 一并删：容器按设计只读 chunks.meta.json（chunks.db 是本地
+# process/graph-build 的 86MB 中间库，chunks.json 是已退役的 61MB 旧派生）；base 若
+# 恰好带过旧库，留着会让 chunks_meta_read() 优先读到旧指纹（2026-11-27 复盘加固）。
+RUN ["rm", "-rf", "/app/storage", "/app/corpus", "/app/lexicon", "/app/artifacts/chunks.db", "/app/artifacts/chunks.json"]
 COPY storage /app/storage
 # ── 大文件分片重组（2026-11-14，2026-11-24 扩到 Graph）：魔搭收紧「非 LFS 单文件
 #    >10MiB 拒收」（pre-receive tree_limits_v1；2026-11-01 的 18400f9 还能带 39MiB
