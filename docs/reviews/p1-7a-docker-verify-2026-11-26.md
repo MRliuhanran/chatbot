@@ -15,6 +15,9 @@ $ curl -v -m 10 https://mshub-registry.cn-zhangjiakou.cr.aliyuncs.com/v2/
 ```
 
 - DNS 正常，TCP 443 连接超时；本机无代理环境变量。
+- **Docker daemon 侧同样不可达**（排除 shell/curl 单侧网络问题）：
+  `docker buildx imagetools inspect <base>` 报
+  `dial tcp 47.92.138.155:443: i/o timeout`。
 - 本机 16 个镜像中没有任何一个同时具备 `qdrant` 二进制 + `infinity_emb` + 模型权重，
   无法直接作为生产 base 的等价替代。
 

@@ -237,7 +237,7 @@ boot 侧 infinity 跳过 warmup calibration（就绪探测真打一发即预热�
 |---|---|
 | 检索/重排模型 | 镜像层（与本地同文件清单、逐文件字节校验）；base 镜像构建期 `tools/fetch_models.sh` 供给（运行时不下载） |
 | GGUF 生成模型 | 镜像层 `/app/ollama_models`；启动后 `ollama create`（manifest 落持久盘，重启零拷贝） |
-| `storage/` + `corpus/` + `lexicon/` + `qdrant_config/` + `artifacts/index_manifest.json` + `artifacts/chunks.meta.json` | **应用层 COPY**（不再是 base 快照）：本地 process/index 的同一次产物，与清单同时进镜像，指纹天然同源；`chunks.meta.json` 还让构建期 verify-build 能核对“process 与 index 同代”。**携带机制（2026-11-14 分片制）**：魔搭收紧「非 LFS 单文件 >10MiB 拒收」（pre-receive tree_limits_v1 实证，两天前的 18400f9 还能带 39MiB 过闸）→ 本代 10 个大文件（~371MiB：dense matrix 83MB + 9 个 qdrant 32MiB mmap 页）出树，由 `storage_pack/` 9MiB 分片 + sha256 manifest 携带（`bash tools/pack_big_storage.sh` 生成并 round-trip 自测，Dockerfile COPY 后重组 + `sha256sum -c` 再进 verify-build；代价：pack 层 rm 后仍占层，镜像重 ~371MB——若体积日后成约束，多阶段 `FROM base` 二次构建 + `COPY --from=builder /app` 是现成逃逸口，可把分片 COPY 层与 rm tombstone 从最终镜像省掉、回到旧重量，但魔搭 parser 对多阶段的支持未实证，动前先小步验证）；`artifacts/chunks.json`（61MB）已随 chunks.db sqlite 化退役出树——chatbot.py 不再写不再读，留盘不入仓 |
+| `storage/` + `corpus/` + `lexicon/` + `qdrant_config/` + `artifacts/index_manifest.json` + `artifacts/chunks.meta.json` | **应用层 COPY**（不再是 base 快照）：本地 process/index 的同一次产物，与清单同时进镜像，指纹天然同源；`chunks.meta.json` 还让构建期 verify-build 能核对“process 与 index 同代”。**携带机制（2026-11-14 分片制）**：魔搭收紧「非 LFS 单文件 >10MiB 拒收」（pre-receive tree_limits_v1 实证，两天前的 18400f9 还能带 39MiB 过闸）→ 本代 12 个大文件（~354MiB：3 个 dense matrix 共 83MB + 8 个 qdrant 32MiB mmap 页 + `graph.kuzu` 15MB）出树，由 `storage_pack/` 9MiB 分片 + sha256 manifest 携带（`bash tools/pack_big_storage.sh` 生成并 round-trip 自测，Dockerfile COPY 后重组 + `sha256sum -c` 再进 verify-build；代价：pack 层 rm 后仍占层，本代 pack 159MB——若体积日后成约束，多阶段 `FROM base` 二次构建 + `COPY --from=builder /app` 是现成逃逸口，可把分片 COPY 层与 rm tombstone 从最终镜像省掉、回到旧重量，但魔搭 parser 对多阶段的支持未实证，动前先小步验证）；`artifacts/chunks.json`（61MB）已随 chunks.db sqlite 化退役出树——chatbot.py 不再写不再读，留盘不入仓 |
 | `ollama_models/` | 可选复用宿主机 Ollama 模型：`-v ~/.ollama/models:/app/ollama_models:ro`；否则运行期把 GGUF 落 `OLLAMA_MODELS` 再 `ollama create` |
 
 ~~~bash
@@ -273,7 +273,7 @@ bash tools/pack_big_storage.sh   # 2026-11-14 起必跑：>10MiB 大文件出树
 # 待 add 的恰好只剩 >10MiB 大文件，交下一步处置）
 git add -f -- storage ':(exclude)storage/**/wal/**'
 # >10MiB 大文件由 pack 分片携带，从 index 清出去（pack 收尾会逐条列出「覆盖文件」，照抄路径）；
-# 漏这步 371MiB 大 blob 会随 push 进构建上下文（preflight⑥ 拦，别赌远端 hook 的运气）
+# 漏这步 ~354MiB 大 blob 会随 push 进构建上下文（preflight⑥ 拦，别赌远端 hook 的运气）
 git rm -r --cached <pack 列出的覆盖文件>
 git add -A storage_pack
 git add artifacts/index_manifest.json artifacts/chunks.meta.json artifacts/graph_manifest.json
@@ -399,6 +399,7 @@ bash tools/ms_release.sh --skip-preflight # 应急：跳过 preflight 全部闸�
 - **D7 8G 性能定档 C + 质量优先**（2026-11-24 用户拍板）：实测 `num_batch` 512/1024/2048 = 560/560/562 tok/s（无效）；Ollama 常驻 37.6s/轮 vs 每轮卸载 29.6s/轮（后者含前缀缓存假象，真实仍在 30~40s）；内存账 = OS ~2.5G + 用户应用 ~2.4G + 双栈 6.75G > 8G，**双栈同驻不可能**。决策 C = 接受 8G 档 20~50s 首字为硬件预期，不采用关 thinking / 缩 top_k / 缩窗口等质量换速度档位。已落地的零质量收益：回答后空闲预热（`RAG_POSTWARM=1`、12s，实测 34.5s→23.2s，-33%；新轮开始自动作废、Stop 不排），以及进程级查询缓存/生成并行预热/换页与正文首字台账。
 - **D8 `RAG_RERANK_MAX_LENGTH` 退役**（2026-11-24）：infinity `/rerank` 契约没有 `max_length` 字段（只吃 query/documents/top_n），该键在现行 http 生产链路上从未生效；配置项删除并进 `RETIRED_ENV_KEYS`（残留会具名报错），进程内 torch 备胎沿用固定 384（`RERANK_MAX_LENGTH` 常量），不再保留"配了却不生效"的旋钮。
 - **D9 supervisord 外部实例复用边界**（2026-11-24 选 A）：端口预检命中外部 qdrant/ollama 时 program 打印复用并退出，外部实例若消失需手动重启（probe 只等启动期就绪）。接受该边界：本地日常以 `./start.sh` 为唯一入口，supervisord 主要服务容器；不恢复"外部实例哨兵"。
+- **A19 发布链路 P1-7a 应用层真构建**（2026-11-26）：官方 base 仓库 `mshub-registry...` 当日 TCP 443 超时，无法 `FROM` 生产 base；改用本机 `rag-chatbot:latest` 合成 base（仅验证用临时 Dockerfile：补 `chunks.db`/`gen_tokenizer`、`verify-build` 期只读 bind mount 宿主 `models`、arm64 补 `build-essential` 编译 `pytrec-eval-terrier`——四处均不进生产 Dockerfile）完成一次真实 `docker buildx build`：`deps-check --app-layer` 21 pin 逐条一致、`storage_pack` 18 分片 `cat|tar` 重组 + `sha256sum -c` 全过、`graph.kuzu` 还原可读、`verify-build` 分块/模型/词表/Graph 指纹全同代（1422 实体 / 5954 关系 / 41 社区）。**暴露并修复两个隐式依赖**（base 碰巧有 ≠ 应用层可依赖）：`semantic-text-splitter==0.33.0`（切分指纹显式记录其版本，base 版本不同即 verify-build 红）、`pyahocorasick==2.3.1`（Graph 实体自动机，缺包 `_KuzuGraphBackend.open()` 直接 ImportError）；两条进 Dockerfile 应用层 pip 行。**未完成**：生产 x86_64 base 构建待仓库可达后由 `bash tools/ms_release.sh` 补跑（合成 base 是 arm64，不能替代 x86_64 wheel/ABI 验证）；完整证据 `docs/reviews/p1-7a-docker-verify-2026-11-26.md`。
 
 ### 10.3 故障矩阵（组件 × 当前行为，全部已取证）
 
