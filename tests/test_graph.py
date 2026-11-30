@@ -1,6 +1,7 @@
 """轴 G：图谱第三路（真实 Kùzu 只读；global 终止是 2026-11-22 死循环的回归钉）。"""
 from __future__ import annotations
 
+import asyncio
 import time
 
 import pytest
@@ -85,3 +86,58 @@ def test_breaker_trips_and_recovers(chatbot_mod, monkeypatch):
     assert breaker.allow() is True          # 冷却到期→半开
     breaker.ok()
     assert breaker.fail() is False          # 计数已清零：单次失败不再立刻熔断
+
+
+def test_async_graph_rank_off_when_plan_none(chatbot_mod):
+    """plan() 返回 None（熔断打开/无实体）时不再强造 global plan 跑图。"""
+    class _Fake:
+        def plan(self, query, source=None):
+            return None
+
+        def rank(self, plan):
+            raise AssertionError("plan=None 时不应再跑 rank")
+
+    ranking = asyncio.run(chatbot_mod._async_graph_rank(None, "普通提问", None, _Fake()))
+    assert ranking.mode == "off" and ranking.hits == ()
+
+
+def test_breaker_open_skips_plan(chatbot_mod):
+    """熔断打开后 plan() 必须返回 None（allow() 真正生效）。"""
+    backend = chatbot_mod._graph_backend()
+    backend._breaker._fails = 0
+    backend._breaker._open_until = time.time() + 60
+    try:
+        assert backend.plan("毛泽东") is None
+    finally:
+        backend._breaker._open_until = 0.0
+        backend._breaker.ok()
+
+
+def test_timeout_counts_toward_breaker(chatbot_mod, monkeypatch):
+    """硬超时/行间超时都要计入熔断，不再无限重试。"""
+    backend = chatbot_mod._graph_backend()
+    backend._breaker._fails = 0
+    backend._breaker._open_until = 0.0
+    plan = chatbot_mod._GraphPlan("global", "超时测试", (), None)
+
+    def _boom(_plan, _deadline):
+        raise chatbot_mod._GraphTimeout("boom")
+
+    monkeypatch.setattr(backend, "_rank_global", _boom)
+    try:
+        ranking = backend.rank(plan)
+        assert ranking.error and "boom" in ranking.error
+        assert backend._breaker._fails == 1
+    finally:
+        backend._breaker.ok()
+
+
+def test_chunks_meta_falls_back_when_db_corrupt(chatbot_mod, monkeypatch, tmp_path):
+    """chunks.db 损坏/被锁时回退同代 chunks.meta.json，而不是让 Graph 直接不可用。"""
+    db = tmp_path / "chunks.db"
+    db.write_bytes(b"not a sqlite database")
+    meta_json = tmp_path / "chunks.meta.json"
+    meta_json.write_text('{"fingerprint": "cafebabe"}', encoding="utf-8")
+    monkeypatch.setattr(chatbot_mod, "CHUNKS_DB", str(db))
+    monkeypatch.setattr(chatbot_mod, "CHUNKS_META_JSON", str(meta_json))
+    assert chatbot_mod.chunks_meta_read()["fingerprint"] == "cafebabe"

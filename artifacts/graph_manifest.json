@@ -1,10 +1,10 @@
 {
   "graph_manifest_version": 3,
-  "build_id": "c50347143ef5dbf0",
-  "built_at": "2026-11-24T22:54:33",
+  "build_id": "91cb7905e68b8d08",
+  "built_at": "2026-11-30T22:29:39",
   "chunk_fingerprint": "7f3b597a39e8d5ab",
   "aliases_fingerprint": "a14672838d26420c",
-  "code_fingerprint": "30b33cc14172",
+  "code_fingerprint": "ae645e84877a",
   "storage": "kuzu",
   "params": {
     "min_pair_weight": 2,

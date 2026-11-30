@@ -1451,7 +1451,6 @@ TURN_STATS_FILE = (os.getenv("RAG_TURN_STATS_FILE") or "").strip() or os.path.jo
 # 绝不让诊断路径变成故障源（与日志 handler 同一原则）。
 TURN_STATS_MAX_BYTES = 10 * 1024 * 1024
 TURN_STATS_BACKUPS = 2
-_JSONL_APPEND_LOCK = threading.Lock()
 
 # 观测（2026-11-10 组件解耦，OTel 核心）：设 RAG_OTLP_ENDPOINT 才生效——未设 = 每轮零
 # 成本 no-op（连 opentelemetry 都不 import，全程懒加载）。OTLP HTTP 端点（Logfire /
@@ -1751,7 +1750,7 @@ def _append_jsonl_row(path, fields, label, rotate_bytes=0, backups=1):
             os.makedirs(parent, exist_ok=True)
         row = {"ts": round(time.time(), 3)}
         row.update(fields)
-        with _JSONL_APPEND_LOCK:
+        with _process_box("jsonl_append_lock", threading.Lock):
             if rotate_bytes:
                 _rotate_jsonl(path, rotate_bytes, backups)
             with open(path, "a", encoding="utf-8") as fh:
@@ -2789,7 +2788,11 @@ def chunks_meta_read():
     字段与库内 meta 同源；库存在且可读时仍以库为准，不让派生副本反客为主。
     """
     if os.path.exists(CHUNKS_DB):
-        meta = chunks_meta_db_read()
+        try:
+            meta = chunks_meta_db_read()
+        except Exception as exc:  # noqa: BLE001 - 库损坏/被锁必须回退 JSON，不能拖垮 Graph
+            log(f"⚠️  读取 {CHUNKS_DB} 失败，回退 {CHUNKS_META_JSON}: {type(exc).__name__}: {exc}")
+            meta = None
         if meta is not None:
             return meta
     try:
@@ -5608,6 +5611,7 @@ class _GraphBuilder:
     def build_kuzu(self):
         """写 Kùzu 单文件图库：外部嵌入式组件，无 HTTP 服务、无 SQLite 查询层。"""
         import csv
+        import shutil
         import tempfile
 
         kuzu = _kuzu()
@@ -5619,6 +5623,7 @@ class _GraphBuilder:
             os.remove(tmp)
         db = kuzu.Database(tmp)
         conn = kuzu.Connection(db)
+        work = None
         try:
             for ddl in (
                 "CREATE NODE TABLE Entity(id STRING, name STRING, kind STRING, surfaces STRING, df INT64, degree INT64, PRIMARY KEY(id))",
@@ -5686,9 +5691,9 @@ class _GraphBuilder:
                 conn.close()
             with contextlib.suppress(Exception):
                 db.close()
+            if work:
+                shutil.rmtree(work, ignore_errors=True)
         os.replace(tmp, GRAPH_DB)
-        with contextlib.suppress(OSError):
-            os.remove(work)
         _write_json_atomic(GRAPH_MANIFEST_JSON, meta, indent=2)
         elapsed = time.perf_counter() - started
         log(
@@ -5730,6 +5735,7 @@ class _KuzuGraphBackend:
         except (OSError, ValueError):
             meta = {}
         db = conn = None
+        ok = False
         try:
             kuzu = _kuzu()
             # 只读打开：允许多个 CLI/评估进程与应用并发读；graph-build 写临时文件后原子替换。
@@ -5791,6 +5797,7 @@ class _KuzuGraphBackend:
                         automaton.add_word(surface, (surface, eid))
             automaton.make_automaton()
             backend = cls(path, meta, entities, automaton, db, conn)
+            ok = True
             log(f"🕸 Kùzu 图已加载: {len(entities)} 实体 / {int(meta.get('relations') or 0)} 关系 / "
                 f"{int(meta.get('communities') or 0)} 社区（build {backend.epoch[:8]}）")
             return backend
@@ -5803,6 +5810,15 @@ class _KuzuGraphBackend:
                     db.close()
             log(f"❌ Kùzu 图加载失败（{type(exc).__name__}: {exc}）")
             return None
+        finally:
+            # 版本/指纹不匹配的早退分支也走这里：显式关连接，不靠 CPython 析构。
+            if not ok:
+                with contextlib.suppress(Exception):
+                    if conn is not None:
+                        conn.close()
+                with contextlib.suppress(Exception):
+                    if db is not None:
+                        db.close()
 
     def close(self):
         with self._lock:
@@ -5989,7 +6005,10 @@ class _KuzuGraphBackend:
             return _GraphRanking(plan.mode, tuple(hits), tuple(used_entities), tuple(used_communities),
                                  round((time.perf_counter() - started) * 1000, 2))
         except _GraphTimeout as exc:
-            return _GraphRanking(plan.mode, error=str(exc),
+            tripped = self._breaker.fail()
+            message = str(exc) + (f"（熔断 {GRAPH_BREAKER_COOLDOWN_S}s）" if tripped else "")
+            log(f"⚠️  Kùzu 图通道超时: {message}")
+            return _GraphRanking(plan.mode, error=message,
                                  elapsed_ms=round((time.perf_counter() - started) * 1000, 2))
         except Exception as exc:
             tripped = self._breaker.fail()
@@ -6929,8 +6948,19 @@ async def _async_graph_rank(http, query, source, backend):
     """
     plan = backend.plan(query, source=source)
     if plan is None:
-        plan = _GraphPlan("global", query, (), source)
-    ranking = backend.rank(plan)
+        # 熔断打开 / 无实体且无全局线索：本轮图通道不参与。
+        # 旧实现这里强造 global plan，把 allow() 与 plan() 的判据一起架空。
+        return _GraphRanking("off")
+    try:
+        # Kùzu 是同步嵌入式驱动：放线程里跑，别让单条查询堵住同一 gather 的
+        # dense/sparse 回调。硬超时只解除等待，线程仍会跑完（Kùzu 查询毫秒级）。
+        ranking = await asyncio.wait_for(
+            asyncio.to_thread(backend.rank, plan),
+            timeout=GRAPH_TIMEOUT_MS / 1000.0 + 1.0,
+        )
+    except asyncio.TimeoutError as exc:
+        backend._breaker.fail()
+        raise GraphUnavailableError(f"图查询超时（>{GRAPH_TIMEOUT_MS}ms）") from exc
     if ranking.error:
         raise GraphUnavailableError(ranking.error)
     return ranking
@@ -7023,16 +7053,25 @@ async def _async_retrieve(engine, query, collection, qfilter, top_k, source, den
             chunks[hit.id] = chunk_from_payload(hit.payload, hit.id)
         graph_only = [pid for pid in graph_rank.point_ids if pid not in chunks]
         if graph_only:
-            recs = await qc.retrieve(collection_name=collection, ids=graph_only,
-                                     with_payload=_payload_selector(RECALL_PAYLOAD_FIELDS), with_vectors=False)
+            try:
+                recs = await qc.retrieve(collection_name=collection, ids=graph_only,
+                                         with_payload=_payload_selector(_recall_fields()), with_vectors=False)
+            except Exception as exc:  # noqa: BLE001 - 图候选回取失败只跳过该通道，不拖垮整轮
+                log(f"⚠️  图候选回取失败（{type(exc).__name__}: {exc}），本轮跳过 {len(graph_only)} 条")
+                recs = []
             for hit in recs:
                 chunks[hit.id] = chunk_from_payload(hit.payload, hit.id)
         candidates = []
         candidate_fused_rank = {}
+        missing = 0
         for rank, (point_id, _score, _res) in enumerate(fused, 1):
             if point_id in chunks:
                 candidates.append(chunks[point_id])
                 candidate_fused_rank[chunks[point_id]["id"]] = rank
+            else:
+                missing += 1
+        if missing:
+            log(f"⚠️  {missing} 条融合命中缺 payload（图候选回取缺失/已删除），本轮跳过")
         if not candidates:
             return {
                 "rankings": rankings, "fused": fused, "candidates": [], "folded": [],
@@ -7174,6 +7213,7 @@ class RAGEngine:
         self._collection_name = COLLECTION_NAME
         self._lexicon_checked = False
         self._chunk_fp_checked = False
+        self._fp_gate_collection = None  # 闸门只对已核对的集合生效；别名切换后必须重检
         self._chunk_fp_logged = False  # 首次指纹比对留痕一次（部署后从日志即可判"产物是否同源"）
         # 稀疏召回 client = 模块级有界池（_sparse_client_lease/_SparseLease，见池头注释）；
         # 池是进程级共享（RAGEngine 每轮新建，池不随引擎生灭）。
@@ -7376,6 +7416,11 @@ class RAGEngine:
         """检索开跑前的指纹闸门：分块指纹取一条 payload 核对，词表指纹全量滚动核对。
         fail-closed——对不上或无从判断就抛错（见 _check_*）；未入库/读不到时不拦截
         （交由检索主路径报"尚未入库"），避免把 503 误报成"指纹不一致"。"""
+        if collection != self._fp_gate_collection:
+            # reindex 后别名指向新集合：旧集合的"已核对"不能继承（fail-open 窗口）。
+            self._chunk_fp_checked = False
+            self._lexicon_checked = False
+            self._fp_gate_collection = collection
         if self._chunk_fp_checked and self._lexicon_checked:
             return
         try:
@@ -7713,7 +7758,7 @@ class RAGEngine:
             steps[STEP_RESULTS] = output
             steps[STEP_RESULT_COUNT] = { "返回": len(output), "请求 top_k": top_k, "候选池": len(candidates), "说明": TRACE_NOTES["条数"], }
             steps[STEP_CONFIDENCE] = confidence
-        if _qc is not None:
+        if _qc is not None and output:
             with _query_cache_lock():
                 _qc[_qck] = copy.deepcopy(output)
         _mark("total", _t_entry)
@@ -7861,7 +7906,7 @@ class RAGEngine:
                 "候选池": len(candidates), "说明": TRACE_NOTES["条数"],
             }
             steps[STEP_CONFIDENCE] = confidence
-        if _qc is not None:
+        if _qc is not None and output:
             with _query_cache_lock():
                 _qc[_qck] = copy.deepcopy(output)
         if timing is not None:
@@ -8632,6 +8677,7 @@ def _startup_fingerprint_selfcheck(env):
     ★ 只读，绝不自动修复：启动期自动修复/复制 storage 都是**已否决方案** —— 那会把
       "数据与代码同源"偷换成"启动时猜一份"，问题被掩盖而不是被发现。不一致只打
       ❌ [probe] 行动话术交人工处理；异常只 warn，绝不因一次读取抖动拖垮容器      （"状态未知 ≠ 已知不一致"，与闸门的网络豁免同一口径）。
+    返回 False = 已确认不一致（cmd_probe 据此退役容器）；True = 通过或跳过（状态未知不阻断）。
     """
     try:
         from qdrant_client import QdrantClient
@@ -8647,24 +8693,25 @@ def _startup_fingerprint_selfcheck(env):
         )
     except Exception as exc:
         log(f"⚠️  [probe] 启动期指纹自检：无法建立 Qdrant 客户端，跳过（不影响服务）: {type(exc).__name__}: {exc}")
-        return
+        return True
     try:
         coll = resolve_collection_name(client)
         try:
             if not client.collection_exists(coll):
                 log(f"⚠️  [probe] 启动期指纹自检：集合 {coll} 不存在（尚未建库），跳过比对（不阻断启动）")
-                return
+                return True
             pts, _ = client.scroll(
                 collection_name=coll, limit=1, with_payload=[CHUNK_FINGERPRINT_FIELD], with_vectors=False,
             )
         except Exception as exc:
             log(f"⚠️  [probe] 启动期指纹自检：读取集合 {coll} 失败，跳过（不阻断启动）: {type(exc).__name__}: {exc}")
-            return
+            return True
         if not pts:
             log(f"⚠️  [probe] 启动期指纹自检：集合 {coll} 为空（尚未入库），跳过指纹比对（不阻断启动）")
-            return
+            return True
         # 分块指纹抽首点成立：一个集合只由一次 index 写成（新集合 + 原子切别名），集合内恒一。
         index_fp = (pts[0].payload or {}).get(CHUNK_FINGERPRINT_FIELD)
+        ok = True
         try:
             current_fp = _chunking_fingerprint(_sources_fingerprint(_document_paths()))
         except Exception as exc:
@@ -8674,6 +8721,7 @@ def _startup_fingerprint_selfcheck(env):
             # 行格式与 _check_chunk_freshness 的闸门日志**逐字同款**：ms_release.sh 用它轮询。
             log(f"🔧 分块指纹: 索引={index_fp} / 当前={current_fp}（一致才放行检索）")
             if index_fp != current_fp:
+                ok = False
                 log("❌ [probe] 分块指纹不一致：索引由另一份分块产物建成，检索闸门会 fail-closed 拒绝检索。"
                     "处置：在有同一份语料/模型的环境重跑 python chatbot.py process && python chatbot.py index，"
                     "重建产物后重新发布（禁止容器内自动修复）。")
@@ -8684,10 +8732,10 @@ def _startup_fingerprint_selfcheck(env):
             current_lex = lexicon_fingerprint(client)
         except Exception as exc:
             log(f"⚠️  [probe] 启动期指纹自检：词表指纹读取失败，跳过（不阻断启动）: {type(exc).__name__}: {exc}")
-            return
+            return True
         if not lex_ids:
             log(f"⚠️  [probe] 启动期指纹自检：集合 {coll} 内没有词表指纹（空集合/旧索引），跳过词表比对")
-            return
+            return True
         # 精度链自检（2026-11-01）：清单精度 = 查询侧将要使用的 dtype。构建期预检已保证同一
         # 台机器上两者一致；这里覆盖"构建机 ≠ 运行机"的部署场景，发布日志里能直接看到结论。
         try:
@@ -8704,6 +8752,7 @@ def _startup_fingerprint_selfcheck(env):
             if _idx_prec:
                 log(f"🧪 精度链: 索引={_idx_prec} / 查询={_query_prec}（backend={EMBED_BACKEND}/{RERANK_BACKEND}, dtype={_query_dtype}）")
                 if _idx_prec != _query_prec:
+                    ok = False
                     log(f"❌ [probe] 精度链不一致：索引={_idx_prec} 而查询={_query_prec}；"
                         "构建与运行不在同一预算档。处置：用目标机器的内存预算档重跑 index，"
                         "或显式 RAG_INFINITY_DTYPE 对齐后重新发布（禁止容器内自动修复）。")
@@ -8713,19 +8762,22 @@ def _startup_fingerprint_selfcheck(env):
             log(f"🧮 词表指纹: 索引=混合{json.dumps(dict(lex_ids), ensure_ascii=False)} / 当前={current_lex}")
             log("❌ [probe] 集合内词表指纹混合（sparse 中断/跳页残留：已更新前缀 + 旧后缀，新旧稀疏向量正混同参与融合）。"
                 "处置：重跑 python chatbot.py sparse（或重建 index）后重新发布（禁止容器内自动修复）。")
-            return
+            return False
         index_lex = lex_ids[0][0]
         log(f"🧮 词表指纹: 索引={index_lex} / 当前={current_lex}")
         if index_lex != current_lex:
+            ok = False
             log("❌ [probe] 词表指纹与索引不一致：稀疏通道词空间错配，召回会静默下降。"
                 "处置：重跑 python chatbot.py sparse 对齐后重新发布（禁止容器内自动修复）。")
     except Exception as exc:
         log(f"⚠️  [probe] 启动期指纹自检异常（不影响服务）: {type(exc).__name__}: {exc}")
+        return True
     finally:
         try:
             client.close()
         except Exception:
             pass
+    return ok
 
 
 # ── probe：supervisord 的一次性启动探针（2026-11-22 服务消除 S2/S7/S8/S10 的落点）──
@@ -8836,7 +8888,7 @@ def _warm_resident_model(env=None):
         window = int(model_context_window())
     except Exception as exc:
         log(f"⚠️  [probe] 驻留探针跳过：窗口派生失败 {type(exc).__name__}: {exc}")
-        return
+        return False
     _t0 = time.time()
     try:
         r = _rq.post(
@@ -8850,11 +8902,13 @@ def _warm_resident_model(env=None):
         )
     except Exception as exc:
         log(f"⚠️  [probe] 驻留探针异常 {type(exc).__name__}: {exc}（不阻断，回合冷加载兜底）")
-        return
+        return False
     if r.status_code == 200:
         log(f"[probe] 生成模型已驻留（探针 {time.time() - _t0:.1f}s，num_ctx={window}）——访客首问不背冷加载")
+        return True
     else:
         log(f"⚠️  [probe] 驻留探针 HTTP {r.status_code}（不阻断，回合冷加载兜底）")
+        return False
 
 
 def cmd_probe(args=None):
@@ -8865,6 +8919,9 @@ def cmd_probe(args=None):
     """
     if args is None:
         args = _build_parser().parse_args(["probe"])
+    # 上一次容器/进程可能留下旧标记：先删，app 只认本轮 probe 成功后写的那一个。
+    with contextlib.suppress(OSError):
+        os.remove("/tmp/probe_ready")
     root = os.path.dirname(os.path.abspath(__file__))
     env = os.environ.copy()
     # 本地（OLLAMA_MODELS 常未设，生成模型在桌面版 Ollama 自己的库）也要给落位/manifest
@@ -8909,8 +8966,10 @@ def cmd_probe(args=None):
         log(f"❌ [probe] Kùzu 图库不可用：{exc}（容器将退出交平台重启）")
         return 1
     # 6) 启动期指纹自检（同步）：ms_release.sh 的 300s 验收窗口只等这一行，必须在
-    #    下面的 infinity 冷加载等待（.env 预算 1200s）之前打出。
-    _startup_fingerprint_selfcheck(env)
+    #    下面的 infinity 冷加载等待（.env 预算 1200s）之前打出。确认不一致 = 启动失败。
+    if _startup_fingerprint_selfcheck(env) is False:
+        log("❌ [probe] 启动期指纹自检发现不一致 → 容器将退出交平台重启")
+        return 1
     # 7) http 后端：infinity 就绪探测（一次请求，等待由 RAG_INFINITY_WAIT 折算的超时承担）。
     if EMBED_BACKEND == "http" or RERANK_BACKEND == "http":
         port = (env.get("RAG_INFINITY_PORT") or "8001").strip()
@@ -8926,8 +8985,16 @@ def cmd_probe(args=None):
             return 1
         log(f"[probe] infinity 就绪: embeddings/rerank 探测通过（冷加载 {elapsed:.0f}s）")
     # 8) 驻留预热（无论后端）：2vCPU 串行纪律 —— 排在 infinity 就绪之后，不与检索抢核。
-    _warm_resident_model(env)
-    log("[probe] 启动探针通过：qdrant/ollama/模型/图/指纹/infinity/预热 全部就绪")
+    _warm_ok = _warm_resident_model(env)
+    # 就绪标记：supervisord 的 app 进程等这个文件才启动（见 supervisord.conf）。
+    # 预热失败属非阻断（首问冷加载兜底），不拦 app。
+    try:
+        with open("/tmp/probe_ready", "w", encoding="utf-8") as _f:
+            _f.write("1")
+    except OSError:
+        pass
+    log("[probe] 启动探针通过：qdrant/ollama/模型/图/指纹/infinity 就绪；"
+        + ("预热就绪" if _warm_ok else "预热未完成（首问冷加载，不阻断）"))
     return 0
 
 
@@ -9246,8 +9313,11 @@ def _login_register(st, phone):
     return sid
 
 
-def _login_touch(sid):
-    """每次 rerun 续期（滑动窗口）。token 无效/过期返回 None。"""
+def _login_touch(sid, st=None):
+    """每次 rerun 续期（滑动窗口）。token 无效/过期返回 None。
+
+    设备指纹只做识别记录：变化时告警一次，不拦截（内测登录不是认证）。
+    """
     if not sid:
         return None
     reg = _login_registry()
@@ -9258,6 +9328,10 @@ def _login_touch(sid):
         if not sess:
             return None
         sess["last_seen"] = now
+        if st is not None and sess.get("fp") and not sess.get("fp_mismatch") \
+                and _login_fingerprint(st) != sess["fp"]:
+            sess["fp_mismatch"] = True
+            log(f"⚠️  [auth] sid={sid[:8]} 设备指纹变化（token 跨设备使用？仅记录，不拦截）")
         return dict(sess)     # 复制出去：调用方不持锁使用
 
 
@@ -9318,7 +9392,7 @@ def run_streamlit():
     # ── 登录门（本地手机号）：开关开着就必须先登录，没有任何第三方 IdP ──
     if LOGIN_ENABLED:
         _sid = str(st.query_params.get("t") or "").strip()
-        _login_sess = _login_touch(_sid)
+        _login_sess = _login_touch(_sid, st)
         if not _login_sess:
             if _sid:
                 st.query_params.clear()   # 过期/无效 token 不留在地址栏
@@ -9421,6 +9495,7 @@ def _warm_engine(engine):
             # → 生成探针没跑、本周期 llama 零装载、首问必背冷加载）。改用与 probe
             # 同一实现的 _probe_infinity：成功即 embeddings/rerank 已真打
             # 一发（探针即预热）；失败只 warn，不把检索问题拖垮生成预热。
+            _inf_ok = True
             if EMBED_BACKEND == "http" or RERANK_BACKEND == "http":
                 port = (os.environ.get("RAG_INFINITY_PORT") or "").strip()
                 if not port:
@@ -9436,6 +9511,7 @@ def _warm_engine(engine):
                     (os.environ.get("RAG_RERANK_MODEL_NAME") or RERANK_MODEL_NAME),
                     wait_budget,
                 )
+                _inf_ok = _ok
                 if _ok:
                     log(f"[预热] infinity 就绪（{_el:.0f}s），embeddings/rerank 已预热")
                 else:
@@ -9480,7 +9556,8 @@ def _warm_engine(engine):
                     f"生成模型预热返回空正文（done_reason={(data or {}).get('done_reason')!r}, "
                     f"eval_count={(data or {}).get('eval_count')!r}）—— 链路通但一个字都没产出"
                 )
-            log(f"模型预热完成（嵌入/重排/生成，探针 {_reply.strip()[:20]!r}）")  # type: ignore[union-attr]
+            _warmed = "嵌入/重排/生成" if _inf_ok else "生成（嵌入/重排跳过：infinity 未就绪）"
+            log(f"模型预热完成（{_warmed}，探针 {_reply.strip()[:20]!r}）")  # type: ignore[union-attr]
             try:
                 with open("/tmp/warm_ready", "w", encoding="utf-8") as _wf:
                     _wf.write("1")

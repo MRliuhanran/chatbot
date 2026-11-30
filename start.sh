@@ -70,6 +70,7 @@ case "${1:-start}" in
         fi
         # 进程已退但 socket 文件可能残留；supervisord 会把它当“已在监听”拒启。
         [ -S "${SOCK}" ] && rm -f "${SOCK}"
+        rm -f /tmp/probe_ready   # 本地 /tmp 跨 restart 存活；清掉旧标记，app 只认本轮 probe
         _log "后台启动 supervisord（配置 ${CONF}；程序日志 ${MAIN_LOG}）"
         # setsid：脱离调用方进程组/会话 —— nohup 只挡 SIGHUP，挡不住"按进程组清理"
         # （IDE/CI/agent 终端在命令收尾时常见）；setsid 后 supervisord 自成会话，

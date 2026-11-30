@@ -40,7 +40,8 @@
 #      不再按「未见=ABSENT 放行」——旧契约要等用户先发一次检索才打指纹行，10-31 事故正是
 #      这样漏过了 923/350。且两侧必须相等、索引侧必须等于 EXPECTED_FP。
 #   2) 模型装载/落位行（📦 [模型装载] 全部就绪（零下载命中） 或 [模型落位] ×≥2）。
-#   3) 运行日志无 RuntimeError、无 ❌ [probe]（启动探针失败）；infinity 就绪行尽力检查。
+#   3) probe 完成行 `[probe] 启动探针通过`（指纹行早于 infinity 冷加载，不能单独放行）+
+#      Streamlit /_stcore/health 返回 200；运行日志无 RuntimeError、无 ❌ [probe]。
 #   4) 🧮 词表指纹 启动行只记录不阻断（稀疏侧仍由检索期词表闸门兜底）。
 set -euo pipefail
 
@@ -56,6 +57,10 @@ BUILD_TIMEOUT="${BUILD_TIMEOUT:-1500}"     # 首窗口上限（秒）：须覆�
                                            # 2026-10-27 23:37 实证：卡在 runner 排队的第 30 分钟由超时重触发解围
 POLL_INTERVAL="${POLL_INTERVAL:-20}"
 VERIFY_TIMEOUT="${VERIFY_TIMEOUT:-300}"   # 等「启动期分块指纹行」的上限（秒）；数据层变大后启动变慢可调高
+PROBE_TIMEOUT="${PROBE_TIMEOUT:-1500}"    # 等 `[probe] 启动探针通过` 的上限（秒）；须覆盖 .env 的 RAG_INFINITY_WAIT=1200
+DEPLOY_GRACE="${DEPLOY_GRACE:-300}"       # 触发部署后等状态离开 Running 的上限（秒）；防在旧部署上验收
+HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-180}"   # HTTP 健康检查重试上限（秒）
+HEALTH_URL="${HEALTH_URL:-https://studio-${OWNER}-${STUDIO}.api-inference.modelscope.net/_stcore/health}"
 VERIFY_INTERVAL="${VERIFY_INTERVAL:-10}"  # 轮询运行日志的间隔（秒）
 EXPECTED_FP=""                             # 来自 artifacts/index_manifest.json 的 chunk_fingerprint
 
@@ -401,6 +406,8 @@ if [ "${VERIFY_ONLY}" != "1" ]; then
   #    （2026-10-28 01:11→01:27 实证：烤镜像 4.9G 推仓库要 16min+，fixed 死线会误杀真进度），
   #    日志停滞（>阈值）才重触发；两次停滞直接退出归因。
   _deadline=$(( $(date +%s) + BUILD_TIMEOUT ))
+  _deploy_grace=$(( $(date +%s) + DEPLOY_GRACE ))
+  _saw_building=0
   _retrigged=0; _live_extend=0
   while : ; do
     sleep "${POLL_INTERVAL}"
@@ -408,10 +415,18 @@ if [ "${VERIFY_ONLY}" != "1" ]; then
     _t=$(( $(date +%s) ))
     echo "  [$(date +%H:%M:%S)] state=${STATE}"
     case "${STATE}" in
-      Building) ;;
+      Building) _saw_building=1 ;;
       *Fail*|*fail*|*Stop*|*Error*) echo "❌ 构建失败（state=${STATE}）"; exit 1 ;;
       Running)
-        echo "✅ 构建+调度完成 → 进入运行日志验收"; break ;;
+        if [ "${_saw_building}" = "1" ]; then
+          echo "✅ 构建+调度完成 → 进入运行日志验收"; break
+        fi
+        if [ "$(date +%s)" -ge "${_deploy_grace}" ]; then
+          echo "❌ 触发部署后 ${DEPLOY_GRACE}s 内状态一直 Running，未见本次构建进入 Building"
+          echo "   拒绝在旧部署上验收（日志会看起来干净）；确认部署请求成功或调大 DEPLOY_GRACE 后重试"
+          exit 1
+        fi
+        echo "  （状态仍 Running：等本次部署进入 Building 再验收）" ;;
       *)
         echo "  （未知状态，继续观察）" ;;
     esac
@@ -440,6 +455,11 @@ if [ "${VERIFY_ONLY}" != "1" ]; then
   done
 else
   # --verify-only：不 push；但仍需要 EXPECTED_FP 才能判定「索引是否就是仓库那次 index」
+  STATE="$(_studio_state)"
+  if [ "${STATE}" = "Building" ]; then
+    echo "❌ 当前状态 Building：新部署尚未完成，--verify-only 会读到旧日志；等 Running 后再跑"
+    exit 1
+  fi
   _load_expected_fp
 fi
 
@@ -447,23 +467,46 @@ fi
 echo "── 运行日志验收 ──"
 FAIL=0
 say() { echo "$*"; }
+STARTUP_LOGS=""   # 首次见到指纹行时的日志快照：probe 完成前启动行可能已滚出当前窗口
 
 _wait_startup_fp() {  # 轮询运行日志直到出现启动期分块指纹行（或超时）
   local deadline=$(( $(date +%s) + VERIFY_TIMEOUT ))
   while : ; do
     LOGS="$(_run_logs)"
-    if [ -n "${LOGS}" ] && printf '%s\n' "${LOGS}" | grep -q '🔧 分块指纹'; then return 0; fi
+    if [ -n "${LOGS}" ] && printf '%s\n' "${LOGS}" | grep -q '🔧 分块指纹'; then STARTUP_LOGS="${LOGS}"; return 0; fi
     if [ "$(date +%s)" -ge "${deadline}" ]; then return 1; fi
     echo "  [$(date +%H:%M:%S)] 未见启动期分块指纹行，${VERIFY_INTERVAL}s 后再取（上限 ${VERIFY_TIMEOUT}s）"
     sleep "${VERIFY_INTERVAL}"
   done
 }
 
+_wait_probe_done() {  # 轮询运行日志直到 probe 打完成行（含 infinity 冷加载）；刷新 LOGS
+  local deadline=$(( $(date +%s) + PROBE_TIMEOUT ))
+  while : ; do
+    LOGS="$(_run_logs)"
+    if [ -n "${LOGS}" ] && printf '%s\n' "${LOGS}" | grep -q '\[probe\] 启动探针通过'; then return 0; fi
+    if [ "$(date +%s)" -ge "${deadline}" ]; then return 1; fi
+    echo "  [$(date +%H:%M:%S)] 未见 probe 完成行，${VERIFY_INTERVAL}s 后再取（上限 ${PROBE_TIMEOUT}s）"
+    sleep "${VERIFY_INTERVAL}"
+  done
+}
+
+_wait_health() {  # HTTP 健康：probe 完成 ≠ Streamlit 已监听；给 app 一点启动时间
+  local deadline=$(( $(date +%s) + HEALTH_TIMEOUT )) code
+  while : ; do
+    code="$(curl -sS -o /dev/null -w '%{http_code}' -m 5 \
+      -H "Authorization: Bearer ${TOKEN}" "${HEALTH_URL}" 2>/dev/null || true)"
+    [ "${code}" = "200" ] && return 0
+    if [ "$(date +%s)" -ge "${deadline}" ]; then return 1; fi
+    sleep 5
+  done
+}
+
 if [ "${VERIFY_ONLY}" = "1" ]; then
-  echo "  （--verify-only：直接读当前运行日志，不等待启动）"
-  LOGS="$(_run_logs)"
+  echo "  （--verify-only：直接读当前运行日志，不等待启动；无法证明这是本次新部署）"
+  LOGS="$(_run_logs)"; STARTUP_LOGS="${LOGS}"
 elif _wait_startup_fp; then
-  echo "  ✅ 已见启动期分块指纹行：$(printf '%s\n' "${LOGS}" | grep -m1 '🔧 分块指纹' | sed 's/^ *//')"
+  echo "  ✅ 已见启动期分块指纹行：$(printf '%s\n' "${STARTUP_LOGS}" | grep -m1 '🔧 分块指纹' | sed 's/^ *//')"
 else
   echo "  ❌ 启动后 ${VERIFY_TIMEOUT}s 内未见 '🔧 分块指纹: 索引=… / 当前=…' 行"
   echo "     新版本 probe 启动期必打这一行；未见 = 应用没走完启动（或日志接口没拉到）。"
@@ -471,10 +514,28 @@ else
   FAIL=1
 fi
 
+# probe 完成行才是启动闸门真正放行的信号（指纹行早于 infinity 冷加载约 3 分钟）。
+if [ "${VERIFY_ONLY}" != "1" ]; then
+  if _wait_probe_done; then
+    say "  ✅ 已见 probe 完成行：$(printf '%s\n' "${LOGS}" | grep -m1 '\[probe\] 启动探针通过' | sed 's/^ *//')"
+  else
+    say "  ❌ ${PROBE_TIMEOUT}s 内未见 '[probe] 启动探针通过'（probe 未完成/失败）"
+    FAIL=1
+  fi
+fi
+
+# probe 通过 ≠ Streamlit 已监听：再打一次真实 HTTP，避免 7860 未起也判 PASS。
+if _wait_health; then
+  say "  ✅ HTTP 健康: ${HEALTH_URL} → 200"
+else
+  say "  ❌ HTTP 健康检查未通过（${HEALTH_URL} 在 ${HEALTH_TIMEOUT}s 内未返回 200）"
+  FAIL=1
+fi
+
 if [ -z "${LOGS}" ]; then echo "❌ 运行日志为空（状态未翻 Running 或日志接口延迟）；稍后可用 --verify-only 复跑"; exit 1; fi
 
 # 分块指纹判定：两侧相等 + 索引侧 == EXPECTED_FP。到点未见/不等都是 FAIL（无 ABSENT 放行）。
-_fp_verdict="$(printf '%s\n' "${LOGS}" | "${PY_BIN}" -c '
+_fp_verdict="$(printf '%s\n%s\n' "${STARTUP_LOGS}" "${LOGS}" | "${PY_BIN}" -c '
 import re,sys
 expected=(sys.argv[1] if len(sys.argv) > 1 else "").strip().lower()
 pat=re.compile(r"分块指纹: *索引=([0-9a-fA-F]+) */ *当前=([0-9a-fA-F]+)")
@@ -513,7 +574,7 @@ esac
 # 词表指纹启动行：两边相等 → PASS；不等 → FAIL（稀疏通道已错配，召回会静默下降）。
 # 未见行不阻断：平台日志行会被 ~2KB 截断/丢行（page_size=100 已尽量补全），且稀疏侧
 # 一致性仍由检索期词表闸门长期兜底；「分块指纹行」才是必见判据。
-_lex_verdict="$(printf '%s\n' "${LOGS}" | "${PY_BIN}" -c '
+_lex_verdict="$(printf '%s\n%s\n' "${STARTUP_LOGS}" "${LOGS}" | "${PY_BIN}" -c '
 import re,sys
 pat=re.compile(r"词表指纹: *索引=([0-9a-fA-F]+) */ *当前=([0-9a-fA-F]+)")
 pairs=[]
