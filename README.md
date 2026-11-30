@@ -101,11 +101,12 @@ open http://127.0.0.1:8501
 **supervisord 单编排入口（2026-11-22 起是唯一编排面）**：`supervisord.conf` 托管五个 program ——
 qdrant/ollama（priority 10；端口被外部实例占用时 bind 失败自退 = 复用语义，`supervisorctl status` 里
 EXITED 即“复用外部实例”）、probe（priority 20；启动闸门：Qdrant/Ollama/模型/图就绪 + 分块指纹自检 +
-infinity 就绪等待 + 常驻预热；非 0 退出即向 supervisord 发 SIGTERM 退役容器）、app（priority 30，
-`chatbot.py serve` → exec streamlit）、infinity（priority 40，argv 直书 conf：两对
-`--model-id/--served-model-name`，与旧 `_infinity_spec` 逐字对齐）。所有 program 输出经 `/dev/fd/1` 进
-supervisord 的 stdout（容器 = docker logs，本地 = `artifacts/logs/supervisord.log`），ms_release 的
-`🔧 分块指纹` 300s 契约由此成立。常用：`./start.sh start|stop|restart|status|logs`。
+infinity 就绪等待 + 常驻预热；确认指纹不一致即以非 0 退出并向 supervisord 发 SIGTERM 退役容器）、
+infinity（priority 15，与 probe 的等待并行；argv 直书 conf：两对 `--model-id/--served-model-name`，与旧
+`_infinity_spec` 逐字对齐）、app（priority 30，先等 probe 写 `/tmp/probe_ready` 再 `chatbot.py serve` →
+exec streamlit）。所有 program 输出经 `/dev/fd/1` 进 supervisord 的 stdout（容器 = docker logs，本地 =
+`artifacts/logs/supervisord.log`），`🔧 分块指纹` 与 `[probe] 启动探针通过` 由此可被 ms_release 轮询。
+常用：`./start.sh start|stop|restart|status|logs`。
 
 所有命令最终都落到 `chatbot.py` 的 CLI；`start.sh` 只做服务编排与命令透传。
 
@@ -231,7 +232,7 @@ boot 侧 infinity 跳过 warmup calibration（就绪探测真打一发即预热�
 
 ### 7.2 构建与运行
 
-**模型三层部署（2026-10-27 最快化定案；属于 base 的构建期，日常发布不重跑）**：① 镜像层烤权重——base 镜像的 `fetchmodels` stage 构建期拉魔搭 CDN，组级层缓存命中即零下载（`ARG MODELS_REV` 不变即命中）；② 持久盘 `/mnt/workspace` 暖 ollama blobs（重启零拷贝）；③ base 构建期兜底 `bash tools/fetch_models.sh`（自包含下载器，2026-11-22 从 start.sh 迁出；本仓库 `Dockerfile` 只打应用层、不执行下载）——运行期**不再下载**（S8/S12：probe 只做文件存在检查 + 本地 GGUF `ollama create`）。Running 后 probe 启动期即打印 `🔧 分块指纹`（发布脚本轮询该行做验收，上限 300s，不再靠固定 sleep 猜）。启动编排在 2026-10-31 远程 DeployFailed 后加固并沿用：**app 与 infinity 并行 spawn**（7860 先监听，不占部署探测窗口；检索由指纹/词表闸门和运行期 `_warm_engine` 的 infinity 等待兜底），Qdrant 冷载入预算 `RAG_QDRANT_WAIT`（默认 300s）由 probe 执行。
+**模型三层部署（2026-10-27 最快化定案；属于 base 的构建期，日常发布不重跑）**：① 镜像层烤权重——base 镜像的 `fetchmodels` stage 构建期拉魔搭 CDN，组级层缓存命中即零下载（`ARG MODELS_REV` 不变即命中）；② 持久盘 `/mnt/workspace` 暖 ollama blobs（重启零拷贝）；③ base 构建期兜底 `bash tools/fetch_models.sh`（自包含下载器，2026-11-22 从 start.sh 迁出；本仓库 `Dockerfile` 只打应用层、不执行下载）——运行期**不再下载**（S8/S12：probe 只做文件存在检查 + 本地 GGUF `ollama create`）。Running 后 probe 启动期即打印 `🔧 分块指纹`（发布脚本轮询该行做验收，上限 300s，不再靠固定 sleep 猜）。启动编排在 2026-10-31 远程 DeployFailed 后加固并沿用：**infinity 与 probe 并行拉起**（infinity 先监听，probe 等它就绪），**app 等 probe 完成标记后才监听**——消除“7860 先可用、检索依赖未就绪”的窗口；Qdrant 冷载入预算 `RAG_QDRANT_WAIT`（默认 300s）由 probe 执行。
 
 | 资产 | 来源 |
 |---|---|
@@ -307,7 +308,7 @@ docker exec -it <container> python chatbot.py stages
 ### 7.5 并行
 
 - **构建**：`pydeps`（依赖）/ `fetchmodels`（烤模型）/ `assets` 三个 stage 只在**重烤 base** 时并行；日常发布是单 stage：pip RUN（命中缓存）→ 应用文件层 → 可变数据层 → verify-build，只重打应用+数据层（改代码也不重装依赖）。
-- **运行并行**：supervisord 按 priority 拉起 Qdrant/Ollama（10）→ probe（20）→ app（30）→ infinity（40）；probe 完成模型/图/指纹就绪后才算启动成功，app/infinity 崩溃按 `autorestart` 重拉。
+- **运行并行**：supervisord 按 priority 拉起 Qdrant/Ollama（10）→ infinity（15，与 probe 等待并行）→ probe（20）→ app（30，等 `/tmp/probe_ready`）；probe 完成模型/图/指纹就绪后才算启动成功，app/infinity 崩溃按 `autorestart` 重拉。
 
 ### 7.6 一键发布（tools/ms_release.sh）
 
@@ -320,11 +321,12 @@ bash tools/ms_release.sh --skip-preflight # 应急：跳过 preflight 全部闸�
 
 **preflight（默认开）**：① 本机 Qdrant 仍在跑则拒绝发布（提示先停编排；外部实例对 stop 是 no-op，需 `kill -TERM`，防止把正在写的 storage 打进镜像）；② `python chatbot.py verify-build` 失败即退出；③ 从 `artifacts/index_manifest.json` 取 `chunk_fingerprint` 作 `EXPECTED_FP`，取不到即退出；④ git 追踪完整性——清单必须已跟踪、`storage/` 新索引文件必须 `git add -f`（`git push` 只送已跟踪文件，漏了镜像还是旧 storage），否则拒绝发布；另含**大文件分片一致性闸**（2026-11-14 增补）：磁盘 >10MiB 集合（排除 wal/.deleted/.removed/.tmp，口径与 `pack_big_storage.sh` 逐字节一致）vs `storage_pack/manifest.txt` 路径集合（comm）+ sha256（shasum -c）任一不符 = pack 过期即拦；pack 覆盖的大文件从“遗漏新文件”名单豁免（设计性不入仓，走分片）；⑤ 离线三闸 config-audit / deps-check / lint（2026-11-14 接线，§10.2-A11——兜漏跑 `./start.sh check` 的代码/配置面）；⑥ **推送面 10MiB 体检**（2026-11-15 增补）：对「魔搭远端基线..HEAD」的增量 blob 复算 tree_limits_v1 口径（`git rev-list --objects` + `git cat-file -s`），>10MiB 即拦——11-14 的 REJECTED 炸在 40min 构建排队之后，本地同口径把拦截提前到 push 前（也覆盖 ④ 只看四个数据目录、盯不到的任意路径）；首次推送/离线取不到基线则 ℹ️ 明示跳过，远端 hook 仍兜底。①的失败文案**按 pidfile 所有权分流**：`.qdrant.pid` 存活且在运行名单 → `./start.sh stop`；否则是外部实例 → `kill -TERM` 提示（外部实例对 stop 是 no-op，2026-11-14 发布实证）。**竞态闸（2026-11-15 增补）**：preflight 锚定 `VALIDATED_SHA`、push 前比对——preflight→push 窗口内被并行会话推进的提交未经过本次 preflight，fail-closed 拒发、不自动重跑。
 
-**Running 后验收（轮询运行日志，默认最多 300s / 每 10s；`VERIFY_TIMEOUT` / `VERIFY_INTERVAL` 可调）**：
+**Running 后验收（轮询运行日志，默认指纹行 300s、probe 完成 1500s、HTTP 健康 180s / 每 10s；`VERIFY_TIMEOUT` / `PROBE_TIMEOUT` / `HEALTH_TIMEOUT` / `VERIFY_INTERVAL` 可调）**：
 
 1. 必须见到启动期 `🔧 分块指纹: 索引=… / 当前=…`（probe 启动即打）；**到点未见 = FAIL**（不再按“未见=ABSENT”放行），两侧必须相等且索引侧 = `EXPECTED_FP`；
 2. 模型装载/落位行（可选：S8 后运行期不再下载/落位；镜像或持久盘已有 manifest 时 probe 不打印这类行，`ms_release` 对缺失仅提示不阻断）；
-3. 无 `RuntimeError`、无 `❌ [probe]`（启动探针失败）；infinity 就绪行尽力检查；启动期 `🧮 词表指纹` 行**两侧相等则 PASS、不等则 FAIL**（未见行不阻断——平台日志行会被 ~2KB 截断/丢行，故 `_run_logs` 用 `page_size=100` 取证，稀疏侧另有检索期闸门兜底）。
+3. 必须见到 `[probe] 启动探针通过`（指纹行早于 infinity 冷加载，不能单独放行），且 `/_stcore/health` 返回 200；无 `RuntimeError`、无 `❌ [probe]`；infinity 就绪行尽力检查；启动期 `🧮 词表指纹` 行**两侧相等则 PASS、不等则 FAIL**（未见行不阻断——平台日志行会被 ~2KB 截断/丢行，故 `_run_logs` 用 `page_size=100` 取证，稀疏侧另有检索期闸门兜底）。
+4. 触发部署后必须先观察到状态进入 `Building` 再接受 `Running`（`DEPLOY_GRACE` 内始终 Running = FAIL），防止在旧部署日志上“验收通过”；`--verify-only` 无法证明日志来自新部署，只做当前态体检。
 
 构建超时默认自动重触发一次；`storage` 运行时 churn 不挡发布。
 
@@ -384,7 +386,7 @@ bash tools/ms_release.sh --skip-preflight # 应急：跳过 preflight 全部闸�
 - **D1 检索编排 → Qdrant Query API 服务端融合**（2026-11-10 "拿来即用"解耦第①项）：检索三段（双通道并发 + 客户端 RRF + 按 id 回取）里的**融合段**归位存储引擎——`RAGEngine._server_fusion_points`（dense/sparse 两个 prefetch + `FusionQuery("rrf")`，payload 随交，墙钟 = embed + 1×RTT）。**验收 = 四组对拍全平**（live stub/rerank + multi_turn raw/gold × stub/rerank，全部 recall/mrr/ndcg 读数键逐个相等，0 漂移）；三档回落边界 = ① 非默认通道权重（服务端 RRF 不接受权重，告警一次走客户端融合）② `return_steps` 深追踪（保"每通道名次"可追溯，两路径互斥）③ 融合调用失败兜底纯稠密（对齐旧 `tolerate_sparse_error`；稠密真坏在兜底里照常抛 = fail-closed）。旧路径完全保留，`RAG_SERVER_FUSION=0` 随时重新对拍。
 - **D2 查询缓存 → cachetools TTLCache**（第②项）：`RAG_QUERY_CACHE_TTL/MAX`（默认 60s / 64 条，0=关）。键=(query, top_k, source)，命中 = 零 RTT 零重排（实测 **13.67s → 0.0001s**，读数与直查逐条相同）；命中值 deepcopy 快照隔离（下游改写不污染缓存）；空结果与深追踪不进缓存；cachetools 缺装 = 一次性告警后缓存退场（增收益位不是正确性依赖）；指纹闸门照常每轮先行，fail-closed 不因缓存放开。
 - **D3 观测 → OTel 核心（api/sdk/otlp-http 全家 1.42.1 锁齐）**（第③项）：`RAG_OTLP_ENDPOINT` 设了才生效——未设 = 每轮零成本 no-op（连 opentelemetry 都不 import，懒加载）；Logfire / OTel Collector / 任何 OTLP HTTP 后端**零代码**接入（Logfire 本身就是 OTel 包装，底层选 OTel 后"面板"永远只是配置项）。span `rag.turn` 与 turns 台账吃**同一份 fields**（字段单源加工不复读），起止 = `turn_start`（台账新字段）→ 收尾；2026-11-19 起改为**轮末回溯式整棵树**：`rag.turn` 下按 `phases` 补建 `rag.retrieve(.gate/.recall/.fuse/.rerank)`、`rag.plan`、`rag.generate(.prefill/.decode)` 等子 span（父子关系/时间戳与台账同源，不在 emit 侧重新计时）；同一份 phases 另发 metrics（`rag.turn.count/duration`、`rag.phase.duration`、`ttft/tps`）。全真链路冒烟：本地 OTLP 接收器收 655B protobuf span，`turn_start→ts` 差 = 检索+生成墙钟；离线 InMemory harness 校验 11 个子 span 的父子关系/包络/时长逐段一致。治理记录：本机曾 api 1.45.1 + sdk 1.42.1 混装（`_ExtendedAttributes` import 崩）→ 重装锁齐 1.42.1 后通过。
-- **D4 进程编排 → supervisord**（第⑤项，2026-11-11；**2026-11-22 起是唯一编排面**）：根 `supervisord.conf` 五 program（qdrant/ollama priority 10：端口预检——外部实例已监听则打印复用并退出，端口空闲才起真服务并由 `autorestart` 看护；probe 20 启动闸门，非 0 退出即 SIGTERM supervisord 退役容器；app 30；infinity 40 崩溃自动重拉）。命令逐字对齐旧 start.sh/cmd_all 的 argv（infinity 两对 `--model-id/--served-model-name` 直书 conf，`_infinity_spec` 已删）；.env 经 `bash -c 'set -a; . ./.env; …'` 注入（.env 是唯一事实源）。所有 program 输出经 `/dev/fd/1` 进 supervisord stdout（容器 = docker logs / 本地 = `artifacts/logs/supervisord.log`），`🔧 分块指纹` 300s 契约由此成立。supervisor==4.3.0 进 requirements 与 Dockerfile 应用层 pin（容器已用）。本地 `./start.sh start|stop|restart|status|logs`；容器 `ENTRYPOINT ["supervisord","-n","-c","/app/supervisord.conf"]`。
+- **D4 进程编排 → supervisord**（第⑤项，2026-11-11；**2026-11-22 起是唯一编排面**）：根 `supervisord.conf` 五 program（qdrant/ollama priority 10：端口预检——外部实例已监听则打印复用并退出，端口空闲才起真服务并由 `autorestart` 看护；infinity 15 与 probe 等待并行，probe 20 启动闸门，非 0 退出即 SIGTERM supervisord 退役容器；app 30 等 `/tmp/probe_ready`；infinity 崩溃自动重拉）。命令逐字对齐旧 start.sh/cmd_all 的 argv（infinity 两对 `--model-id/--served-model-name` 直书 conf，`_infinity_spec` 已删）；.env 经 `bash -c 'set -a; . ./.env; …'` 注入（.env 是唯一事实源）。所有 program 输出经 `/dev/fd/1` 进 supervisord stdout（容器 = docker logs / 本地 = `artifacts/logs/supervisord.log`），`🔧 分块指纹` 300s + `[probe] 启动探针通过` 1500s + HTTP 200 的发布验收契约由此成立。supervisor==4.3.0 进 requirements 与 Dockerfile 应用层 pin（容器已用）。本地 `./start.sh start|stop|restart|status|logs`；容器 `ENTRYPOINT ["supervisord","-n","-c","/app/supervisord.conf"]`。
 - **D5 配置校验 → pydantic TypeAdapter**（第⑥项，2026-11-11）：`env_int`/`env_float` 的解析内核换 `TypeAdapter(int/float)`（pydantic-core 的 Rust 实现，pydantic-settings 的底层即 pydantic）——下划线千分位/首尾空白/`nan`/`inf`/上溢到 `1e400=inf` 与内建全同。**唯一语义分叉 = 非 ASCII Unicode 十进制数字**（全角 `１２３`、阿拉伯-印度 `٣٤٥`：pydantic 拒、内建 `int()/float()` 收，`.env` 手改时全角是输入法事故常见产物）——为零漂移在 `except ValidationError` 里垫内建 `int()/float()` 兜底，兜底也失败才抛原 ValueError 具名文案；**函数签名与报错文案逐字节不动**。其余五函数（`env_bool` 词表语义与 pydantic BoolValidator 不同、`env_choice`/`env_int_min`/`env_float_min`/`env_int_any`）保持显式手写——配置边界留在能读的代码里。范围收缩记档：pydantic-settings 只作 pydantic 本体的家族落点，**BaseSettings 组模型未启用**（.env 键位散点手写依旧够用，触发制另议）。验收 = 行为矩阵 **69 case 新旧对拍全平**（含异常消息逐字节）+ stages 四绿（指纹 `3502968fe6f7039e` 不变）+ live 探针与 D1 收工基线全平；requirements 里 pydantic==2.11.7 同步升出传递闭包区。
 - **D6 语料格式解析器终裁 docling**（第④项，选型记录不实施）：候选 docling（IBM，MIT）vs unstructured —— 定 **docling**：① PDF/DOCX/表格版式还原强（TableFormer）且统一导出 markdown/JSON，正好接现有 `*.txt` 产物链；② 纯 python 库，无独立服务/API 形态分叉，与"进程外只有三个推理服务"的项目边界一致；③ MIT 干净。unstructured 落选：依赖链重、优先服务端/API 形态、表格还原弱。触发时的动作：requirements 加 `docling==<本地快照>`；解析入口放 build 阶段（`*.txt` 管线在解析产物之后不变）；**解析器版本升格进 `_CHUNKING_CODE_UNITS` 指纹输入**——换解析器 = 全量重建，把"同语料同产物"守住闸门里。
 - **全量组件审计**（2026-11-11，"能外部的都外部了吗"复核）：手写逻辑逐区过筛后分三类。**已外部**（16 领域全在跑）：streamlit / requests / qdrant-client+Query API（含服务端 RRF 与 qdrant/bm25）/ infinity-emb / semantic-text-splitter / ftfy / OpenCC / pyahocorasick / cachetools / opentelemetry 全家 / supervisord / pydantic TypeAdapter + pydantic-settings / python-dotenv / psutil / tokenizers。**手写有硬理由**（换库负收益，逐条）：evaluate 指标（折叠去重+四层粒度是自定义口径，见 `_eval_row_metrics`）、文件锁陈旧接管+PID 复用判定（filelock 不覆盖；**2026-11-18 翻案**：换 flock 后该问题整类消失，手写实现已删，见 §10.2-A14）、upsert 立即重发（无睡眠，与退避模型相反）、别名切换验证重试、NO_PROXY 双向写入、Ollama NDJSON 流解析（非 SSE，sseclient 不适用）、cgroup v2 cpu.max（psutil 不暴露）、生成/检索显式无重试（设计哲学，§9）。**两项闲置依赖退场**：tenacity==9.1.4（全仓库零 import，重试点全是业务语义）、sentencex==1.0.30（分句/分块 2026-10-14 起已走 TextSplitter，清单忘删；`RAG_SENTENCE_LANG` 同步退役）。卸载后 stages 四绿指纹不变 = 零作用实锤。**剩余候选同日落地（2026-11-11，用户拍板即时换）**：evaluate 指标计分内核换 ir_measures/pytrec_eval（TREC 官方 trec_eval 的 C 实现）——`_eval_row_metrics` 签名/返回型不变，折叠去重、四层粒度、Δ(gold−raw)、hit@k(=Success@k) 口径全留适配层；**pytrec_eval 对同分按 docid 字典序重排（实测同分 `[zz,d1]` 把 d1 提前、RR 0.5→1.0）→ run 分数严格递减（-rank）让库读到真实序，tie 语义不进读数**；本地边界样例 **207 组新旧公式对拍全平（最大浮点差 0.00e+00，连浮点都同源）**，live 冒烟读数与换芯前逐键相同（live 仅 2 条且未踩 tie 位，样本有限；计分等价性由 207 组边界对拍背书——读数级对拍的噪声问题见下条）；依赖 ir_measures==0.4.3 + pytrec-eval-terrier==0.5.11 联动锁（适配层按 Measure 对象取值，不依赖随版本漂的字符串形态）。

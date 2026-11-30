@@ -8965,8 +8965,9 @@ def cmd_probe(args=None):
     except GraphUnavailableError as exc:
         log(f"❌ [probe] Kùzu 图库不可用：{exc}（容器将退出交平台重启）")
         return 1
-    # 6) 启动期指纹自检（同步）：ms_release.sh 的 300s 验收窗口只等这一行，必须在
-    #    下面的 infinity 冷加载等待（.env 预算 1200s）之前打出。确认不一致 = 启动失败。
+    # 6) 启动期指纹自检（同步）：指纹行供 ms_release 的 300s 窗口取证，probe 完成行
+    #    另走 1500s 窗口；必须在下面的 infinity 冷加载等待（.env 预算 1200s）之前打出。
+    #    确认不一致 = 启动失败。
     if _startup_fingerprint_selfcheck(env) is False:
         log("❌ [probe] 启动期指纹自检发现不一致 → 容器将退出交平台重启")
         return 1
