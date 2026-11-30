@@ -8694,6 +8694,7 @@ def _startup_fingerprint_selfcheck(env):
     except Exception as exc:
         log(f"⚠️  [probe] 启动期指纹自检：无法建立 Qdrant 客户端，跳过（不影响服务）: {type(exc).__name__}: {exc}")
         return True
+    ok = True   # 已确认不一致会置 False；后续"读取失败/跳过"不能把它翻回 True
     try:
         coll = resolve_collection_name(client)
         try:
@@ -8711,7 +8712,6 @@ def _startup_fingerprint_selfcheck(env):
             return True
         # 分块指纹抽首点成立：一个集合只由一次 index 写成（新集合 + 原子切别名），集合内恒一。
         index_fp = (pts[0].payload or {}).get(CHUNK_FINGERPRINT_FIELD)
-        ok = True
         try:
             current_fp = _chunking_fingerprint(_sources_fingerprint(_document_paths()))
         except Exception as exc:
@@ -8732,10 +8732,10 @@ def _startup_fingerprint_selfcheck(env):
             current_lex = lexicon_fingerprint(client)
         except Exception as exc:
             log(f"⚠️  [probe] 启动期指纹自检：词表指纹读取失败，跳过（不阻断启动）: {type(exc).__name__}: {exc}")
-            return True
+            return ok
         if not lex_ids:
             log(f"⚠️  [probe] 启动期指纹自检：集合 {coll} 内没有词表指纹（空集合/旧索引），跳过词表比对")
-            return True
+            return ok
         # 精度链自检（2026-11-01）：清单精度 = 查询侧将要使用的 dtype。构建期预检已保证同一
         # 台机器上两者一致；这里覆盖"构建机 ≠ 运行机"的部署场景，发布日志里能直接看到结论。
         try:
@@ -8771,7 +8771,7 @@ def _startup_fingerprint_selfcheck(env):
                 "处置：重跑 python chatbot.py sparse 对齐后重新发布（禁止容器内自动修复）。")
     except Exception as exc:
         log(f"⚠️  [probe] 启动期指纹自检异常（不影响服务）: {type(exc).__name__}: {exc}")
-        return True
+        return ok
     finally:
         try:
             client.close()

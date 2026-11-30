@@ -141,3 +141,35 @@ def test_chunks_meta_falls_back_when_db_corrupt(chatbot_mod, monkeypatch, tmp_pa
     monkeypatch.setattr(chatbot_mod, "CHUNKS_DB", str(db))
     monkeypatch.setattr(chatbot_mod, "CHUNKS_META_JSON", str(meta_json))
     assert chatbot_mod.chunks_meta_read()["fingerprint"] == "cafebabe"
+
+
+def test_selfcheck_mismatch_survives_lex_read_failure(chatbot_mod, monkeypatch):
+    """分块指纹已确认不一致后，词表读取失败不能把结论翻回 True（fail-closed 组合）。"""
+    import qdrant_client
+
+    class _FakeQdrant:
+        def __init__(self, **_kw):
+            pass
+
+        def collection_exists(self, _coll):
+            return True
+
+        def scroll(self, **_kw):
+            class _P:
+                payload = {chatbot_mod.CHUNK_FINGERPRINT_FIELD: "aaaaaaaaaaaaaaaa"}
+            return ([_P()], None)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(qdrant_client, "QdrantClient", _FakeQdrant)
+    monkeypatch.setattr(chatbot_mod, "resolve_collection_name", lambda _client: "c")
+    monkeypatch.setattr(chatbot_mod, "_document_paths", lambda: [])
+    monkeypatch.setattr(chatbot_mod, "_sources_fingerprint", lambda _paths: "s")
+    monkeypatch.setattr(chatbot_mod, "_chunking_fingerprint", lambda _sources: "bbbbbbbbbbbbbbbb")
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("词表读取失败")
+
+    monkeypatch.setattr(chatbot_mod, "_distinct_lexicon_ids", _boom)
+    assert chatbot_mod._startup_fingerprint_selfcheck({}) is False
